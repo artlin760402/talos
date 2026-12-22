@@ -46,6 +46,7 @@ import {
   persistAgentOrder,
   persistMachineOrder,
   reorderAgentList,
+  reorderDropEdge,
   reorderMachineList
 } from '@/store/portal-agent-order'
 import {
@@ -182,6 +183,8 @@ interface AgentCardProps {
   /** Reorder state for this card within its run (HADESK-226). */
   dragging: boolean
   dragOver: boolean
+  /** The card's edge the dragged card would land on, while one hovers it (the insertion line). */
+  dropEdge?: 'after' | 'before'
   run: AgentRun
   /** An agent is opening: every card's Open waits. */
   pending: boolean
@@ -215,13 +218,6 @@ interface MachineDragOrigin {
   x: number
   y: number
 }
-
-/** The drop affordance, painted with the sidebar's own focus ring token. */
-const DROP_TARGET = [
-  'data-[drop-hover=true]:outline-2',
-  'data-[drop-hover=true]:-outline-offset-2',
-  'data-[drop-hover=true]:outline-sidebar-ring'
-].join(' ')
 
 /** The dragged element's dimmed state, so the source card/group reads as lifted. */
 const DRAGGING = 'opacity-60'
@@ -337,7 +333,7 @@ const AgentCardHeading = memo(function AgentCardHeading({
       pending={pending}
     >
       <div
-        className={cn('portal-agent-heading', DROP_TARGET, dragging && DRAGGING)}
+        className={cn('portal-agent-heading', dragging && DRAGGING)}
         data-active-agent={selected ? '' : undefined}
         data-drop-hover={dragOver ? 'true' : undefined}
         data-slot="agent-heading"
@@ -424,6 +420,7 @@ const AgentCard = memo(function AgentCard({
   collapsedSessions,
   dragging,
   dragOver,
+  dropEdge,
   run,
   pending,
   selected,
@@ -497,6 +494,7 @@ const AgentCard = memo(function AgentCard({
     <div
       aria-current={selected ? 'true' : undefined}
       aria-label={qualifiedAgentLabel(agent.label, agent.gateway)}
+      data-drop-edge={dropEdge}
       data-slot="agent-group"
       role="group"
     >
@@ -891,6 +889,7 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
       ? 0
       : activePortalProjects(agentPortalProjectsFor(allProjects, agentOwner(agent)).projects).length
     const dragging = dragAgent?.key === key
+    const dragOver = dragAgent?.machineKey === run.scope && dragOverAgent === key && !dragging
 
     return (
       <AgentCard
@@ -899,7 +898,8 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
         collapsedSessions={collapsedSessions}
         deviceOpen={deviceOpen}
         dragging={dragging}
-        dragOver={dragAgent?.machineKey === run.scope && dragOverAgent === key && !dragging}
+        dragOver={dragOver}
+        dropEdge={dragOver && dragAgent ? reorderDropEdge(run.keys, dragAgent.key, key) : undefined}
         forcedOpen={Boolean(query)}
         hidden={isHidden(agent)}
         key={agentRowKey(agent)}
@@ -944,7 +944,6 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
         <PortalAgentSection
           count={block.rows.length}
           draggingClassName={DRAGGING}
-          dropTargetClassName={DROP_TARGET}
           key={block.key}
           label={block.name || b.sections.unassigned}
           onToggle={query ? undefined : () => props.onToggle(id, open)}
@@ -982,7 +981,10 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
 
           return (
             <div
-              className={cn(DROP_TARGET, machineDragging && DRAGGING)}
+              className={cn(machineDragging && DRAGGING)}
+              data-drop-edge={
+                machineDropHover && dragMachine ? reorderDropEdge(machineKeys, dragMachine, machineKey) : undefined
+              }
               data-drop-hover={machineDropHover ? 'true' : undefined}
               data-open={open}
               data-slot="gateway-group"
