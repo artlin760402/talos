@@ -253,7 +253,7 @@ export function useComposerVoice({
 
   // The chat's reply readers: auto-speak's newest reply, a voice turn's unspoken speech, and
   // a live voice's answer (the turn's text after its last tool call).
-  const { consumePendingResponse, pendingLiveAnswer, pendingResponse, pendingTurnResponse } = voiceReplyReaders(
+  const { consumePendingResponse, pendingLiveAnswer, pendingTurnResponse } = voiceReplyReaders(
     () => $messages.get(),
     sessionId,
     () => busyRef.current
@@ -988,13 +988,7 @@ export function useComposerVoice({
     )
   }, [t])
 
-  useAutoSpeakReplies({
-    conversationActive: voiceConversationActive,
-    failureLabel: t.assistant.thread.readAloudFailed,
-    markSpoken: consumePendingResponse,
-    pendingReply: pendingResponse,
-    sessionId
-  })
+  useAutoSpeakReplies({ conversationActive: voiceConversationActive, sessionId, turnBusy: busy })
 
   return {
     cancelDictation,
