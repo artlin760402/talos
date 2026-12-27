@@ -11910,6 +11910,18 @@
             "default": null,
             "title": "Update Behind"
           },
+          "update_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Update Source"
+          },
           "update_command": {
             "anyOf": [
               {
@@ -12856,6 +12868,18 @@
             ],
             "default": null,
             "title": "Update Behind"
+          },
+          "update_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Update Source"
           },
           "update_command": {
             "anyOf": [
@@ -44153,6 +44177,18 @@
             "default": null,
             "title": "Update Behind"
           },
+          "update_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Update Source"
+          },
           "update_command": {
             "default": "",
             "title": "Update Command",
@@ -45196,6 +45232,18 @@
             ],
             "default": null,
             "title": "Update Behind"
+          },
+          "update_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Update Source"
           },
           "update_command": {
             "default": "",
