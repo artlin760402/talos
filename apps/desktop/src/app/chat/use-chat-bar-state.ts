@@ -5,7 +5,12 @@ import { useMemo } from 'react'
 
 import type { HermesGateway } from '@/hermes'
 import { quickModelOptions } from '@/lib/chat-runtime'
-import { currentModelCapabilities, modelOptionsQueryKey, requestModelOptions } from '@/lib/model-options'
+import {
+  currentModelCapabilities,
+  currentModelRetiresOn,
+  modelOptionsQueryKey,
+  requestModelOptions
+} from '@/lib/model-options'
 
 import type { ChatBarState } from './composer/types'
 
@@ -65,6 +70,7 @@ export function useChatBarState({
   const supportsFast = caps ? Boolean(caps.fast) : undefined
   const supportsUltrafast = caps ? Boolean(caps.ultrafast) : undefined
   const contextWindow = caps?.context_window
+  const retiresOn = currentModelRetiresOn(modelOptionsQuery.data, currentProvider, currentModel)
 
   return useMemo<ChatBarState>(
     () => ({
@@ -77,6 +83,7 @@ export function useChatBarState({
         modelMenuContent,
         quickModels,
         reasoningMenuContent,
+        retiresOn,
         supportsFast,
         supportsReasoning,
         supportsUltrafast
@@ -98,6 +105,7 @@ export function useChatBarState({
       modelMenuContent,
       quickModels,
       reasoningMenuContent,
+      retiresOn,
       supportsFast,
       supportsReasoning,
       supportsUltrafast
