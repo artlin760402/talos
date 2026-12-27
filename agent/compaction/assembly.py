@@ -26,7 +26,7 @@ import math
 import re
 import time
 from dataclasses import dataclass
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
 from agent.compaction.stubs import elide
@@ -238,22 +238,37 @@ def _mark_model_only_restatement(row: dict[str, Any]) -> None:
     mark_inflight_restatement(row)
 
 
-def _typed_user_text(content: str) -> str:
+def _typed_user_text(content: str, *, message: Optional[Mapping[str, Any]] = None) -> str:
     """A ``/skill``, bundle or auto-load turn as the user typed it (``/skill do X``); other text unchanged.
     A turn restated after an earlier compaction is still that turn: its replay header comes off first,
     or a second pass would quote the whole skill body as if the user had written it.
-    The line breaks stay: callers redact this text, and a key block is only recognized with them."""
+    The line breaks stay: callers redact this text, and a key block is only recognized with them.
+
+    Also strips ``--- Context Warnings ---`` / ``--- Attached Context ---`` expansion footers while
+    preserving trailing ``@image:`` refs and any follow-up turns folded into a merged user row."""
     from agent.compaction.attempt import _request_text_as_typed
+    from agent.context_references import strip_context_footers
     from agent.skill_commands import skills_loaded_by_scaffold
     from session_rules.turns import describe_skill_invocation, extract_user_instruction_from_skill_message
+    from session_rules.user_provenance import merged_text_constituents
 
-    request = _request_text_as_typed(content)
-    if not skills_loaded_by_scaffold(request):
-        return content
-    described = describe_skill_invocation(request, separator=" ") or ""
-    typed = extract_user_instruction_from_skill_message(request) or ""
-    one_line = " ".join(typed.split())  # how the description ends when the turn has typed text
-    return described.removesuffix(one_line) + typed if one_line and described.endswith(one_line) else described
+    def _clean_part(part: str) -> str:
+        request = _request_text_as_typed(part)
+        if skills_loaded_by_scaffold(request):
+            described = describe_skill_invocation(request, separator=" ") or ""
+            typed_instr = extract_user_instruction_from_skill_message(request) or ""
+            one_line = " ".join(typed_instr.split())
+            typed = described.removesuffix(one_line) + typed_instr if one_line and described.endswith(one_line) else described
+        else:
+            typed = part
+        stripped = strip_context_footers(typed)
+        return stripped if stripped.strip() else typed
+
+    parts = merged_text_constituents(message, content) if message is not None else None
+    if parts is not None:
+        cleaned = [_clean_part(p) for p in parts]
+        return "\n\n".join(c for c in cleaned if c.strip())
+    return _clean_part(content)
 
 
 @dataclass
@@ -398,7 +413,7 @@ class HandoffAndInflightMixin:
             # display_kind notices are operational traffic, not user intent.
             if msg.get("role") != "user" or cls._is_synthetic_compression_user_turn(msg) or msg.get("display_kind"):
                 continue
-            text = _redact_compaction_text(_typed_user_text(_turns.extract_human_user_text(msg)).strip())
+            text = _redact_compaction_text(_typed_user_text(_turns.extract_human_user_text(msg), message=msg).strip())
             if not text:
                 continue
             text = " ".join(text.split())
@@ -427,13 +442,13 @@ class HandoffAndInflightMixin:
             if msg.get("role") != "user" or not _is_real_user_message(msg):
                 continue
             human_text = _turns.user_row_provenance(msg, for_task=True).human_text
-            text = _redact_compaction_text(_typed_user_text(human_text).strip())
+            text = _redact_compaction_text(_typed_user_text(human_text, message=msg).strip())
             if not text:
                 continue
             if len(text) > _ACTIVE_TASK_MAX_CHARS:
                 # Past the cap, drop a gateway reply quote first so elision cannot keep the quote
                 # and cut the request.
-                text = _redact_compaction_text(_authored_request_text(_typed_user_text(human_text))) or text
+                text = _redact_compaction_text(_authored_request_text(_typed_user_text(human_text, message=msg))) or text
             text = re.sub(r"\s+", " ", text)
             # Elide AFTER repr: repr would escape the marker's "Hermes's" and hide a copy from the
             # guard. Authored text within the cap stays whole; a longer request split out of an
