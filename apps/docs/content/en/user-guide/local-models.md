@@ -180,7 +180,25 @@ local_runtime:
   backend: auto      # auto | cuda | metal | vulkan | hip | cpu
   detect_ports: [8081]  # extra ports to probe for a llama-server you run
                         # yourself (the default probe is :8080 only)
+  launch_overrides: {}  # optional per-model prefill overrides (see below)
 ```
+
+`launch_overrides` sets exact per-model `batch-size` / `ubatch-size` values for the
+managed runtime, for example:
+
+```yaml
+local_runtime:
+  launch_overrides:
+    gpt-oss-20b-MXFP4:
+      batch-size: 16384
+      ubatch-size: 8192
+```
+
+Values must be positive integers and may raise or lower the context policy's
+default. `ubatch-size` is clamped to `batch-size`, and overrides are re-applied
+whenever the preset file is regenerated (including the idle refit). Larger
+prefill batches need more GPU/compute-buffer memory; only set values you have
+measured to fit on your machine.
 
 Running `llama-server` yourself on a fixed port works with the same
 `model.provider: llamacpp` selection — either list the port in
