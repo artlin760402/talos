@@ -333,6 +333,11 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   )
 }
 
+/** A radio or checkbox: an input, but one that takes no text. */
+export function isChoiceInput(target: EventTarget | null): target is HTMLInputElement {
+  return target instanceof HTMLInputElement && (target.type === 'radio' || target.type === 'checkbox')
+}
+
 const INPUT_SAFE_ACTIONS = new Set([
   'composer.modelPicker',
   'composer.voice',
