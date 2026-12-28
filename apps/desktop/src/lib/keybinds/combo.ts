@@ -294,7 +294,9 @@ function isClosing(overlay: HTMLElement): boolean {
 /** A dropdown menu fading out: the one overlay that leaves focus in a text field when it is gone
  *  (DropdownMenuContent). Any other would take it back to its opener in the middle of a word. */
 function isClosingMenu(overlay: HTMLElement): boolean {
-  return isClosing(overlay) && Boolean(overlay.firstElementChild?.getAttribute('data-slot')?.startsWith('dropdown-menu-'))
+  return (
+    isClosing(overlay) && Boolean(overlay.firstElementChild?.getAttribute('data-slot')?.startsWith('dropdown-menu-'))
+  )
 }
 
 /** True while any overlay keeps letters from the message: not a dropdown menu fading out, and not a
@@ -377,11 +379,16 @@ export function actionAllowedInInput(actionId: string, combo: string): boolean {
   // text navigation: a single primary modifier (⌘← line-start, Ctrl+PgUp,
   // ⌘⇧← selection) or bare Alt (⌥← word-jump). A chord that carries Alt on
   // top of a primary modifier (⌘⌥←, Ctrl+Alt+←) has no native text-editing
-  // meaning, so an explicitly rebound global action keeps firing while
+  // meaning, nor does Alt+Shift+arrow for an action that opts in, so such a
+  // global action keeps firing while
   // typing — the same shape as the shipped `mod+alt+t` tab-strip default.
   const hasPrimary = parts.includes('mod') || parts.includes('ctrl')
 
-  if (TEXT_NAVIGATION_KEYS.has(base) && !(hasPrimary && parts.includes('alt'))) {
+  const altChord =
+    parts.includes('alt') &&
+    (hasPrimary || (parts.includes('shift') && keybindActionAllowedInEditableTarget(actionId, combo)))
+
+  if (TEXT_NAVIGATION_KEYS.has(base) && !altChord) {
     return false
   }
 
