@@ -180,6 +180,7 @@ import { UpdatesOverlay } from '../updates-overlay'
 import { archiveSessionActions } from './archive-session-actions'
 import { ContribWiringContext } from './context'
 import { submitToFrontChat } from './front-chat'
+import type { CronTranscriptWatch } from './hooks/background-sync-cron'
 import {
   hydrateStoredSessionTranscript,
   profileScopeForTranscriptSession,
@@ -644,10 +645,11 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   // Refresh any active transcript changed by another process. Signature-gated
   // so a no-change event does not churn the thread.
   const refreshActiveTranscript = useCallback(
-    () =>
+    (cronWatch?: CronTranscriptWatch) =>
       reconcileActiveTranscript({
         activeSessionIdRef,
         busyRef,
+        cronWatch,
         requestSequenceRef: activeTranscriptRequestSequenceRef,
         resolveSession: resolveActiveTranscriptSession,
         selectedStoredSessionIdRef,
@@ -1006,8 +1008,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     updateSessionState
   })
 
-  // sessions.changed refreshes every open transcript; only messaging retains
-  // the periodic safety-net it already had before this fix.
+  // Messaging and scheduler-owned runs also have a visible-window backstop.
   // Keep app data live while the gateway is open (on-connect reseed + the
   // cron / messaging / transcript visibility polls + fresh-draft reseed).
   useBackgroundSync({
