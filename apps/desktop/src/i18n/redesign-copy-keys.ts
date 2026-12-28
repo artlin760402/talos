@@ -44,6 +44,7 @@ import { readingWidthLabels } from '@/app/settings/appearance-advanced-copy'
 import { appearanceOverviewCopy } from '@/app/settings/appearance-overview-copy'
 import { appearanceThemeCopy } from '@/app/settings/appearance-theme-copy'
 import { cloudMachinesCopy } from '@/app/settings/cloud-machines-copy'
+import { machineUpdateCopy } from '@/app/settings/machine-update-copy'
 import { machineVersionCopy } from '@/app/settings/machine-version-copy'
 import { rareFieldsCopy } from '@/app/settings/rare-fields-copy'
 import { redesignNavigationCopy } from '@/app/settings/redesign-navigation-copy'
@@ -84,6 +85,7 @@ export const REDESIGN_COPY_MODULES: readonly RedesignCopy<unknown>[] = [
   lightRipgrepCopy,
   lightSetupCopy,
   lightToolsCopy,
+  machineUpdateCopy,
   machineVersionCopy,
   newSessionCopy,
   overviewActionsCopy,
