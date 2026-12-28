@@ -43,7 +43,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { runtimeTranslations, useI18n } from '@/i18n'
 import { subscribeRuntimeI18nLocale } from '@/i18n/runtime'
 import type { ChatMessage } from '@/lib/chat-messages'
-import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
+import { newSessionTitle, sessionTitle } from '@/lib/chat-runtime'
 import { useStoresSelector } from '@/lib/use-session-slice'
 import { createComposerAttachmentScope, draftTitleFor, takeSessionDraft } from '@/store/composer'
 import { $gatewaySwitching } from '@/store/gateway-switch'
@@ -1086,7 +1086,7 @@ export function tileTitle(storedSessionId: string): string {
       return explicit
     }
 
-    return $portalShell.get() ? runtimeTranslations().sidebar.row.untitledPlaceholder : NEW_SESSION_TITLE
+    return $portalShell.get() ? runtimeTranslations().sidebar.row.untitledPlaceholder : newSessionTitle()
   }
 
   // An unsent draft's stub (or a listed row whose first send has not named it)
@@ -1141,7 +1141,7 @@ function tileDragPayload(storedSessionId: string): SessionDragPayload {
       ? sessionTitle(stored)
       : tile?.workspaceTabTitle ||
         draftTitleFor(storedSessionId) ||
-        ($portalShell.get() ? runtimeTranslations().sidebar.row.untitledPlaceholder : NEW_SESSION_TITLE)
+        ($portalShell.get() ? runtimeTranslations().sidebar.row.untitledPlaceholder : newSessionTitle())
 
   return { id: storedSessionId, profile: stored?.profile ?? '', title: workspaceOwnerTitle(title, tile) }
 }
