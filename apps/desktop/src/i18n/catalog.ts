@@ -4,7 +4,7 @@ import { en } from './en'
 import { es } from './es'
 import { fr } from './fr'
 import { ja } from './ja'
-import { pt } from './pt'
+import { ptBR } from './pt'
 import { ru } from './ru'
 import type { BundledLocale, Translations } from './types'
 import { zh } from './zh'
@@ -23,7 +23,7 @@ export const TRANSLATIONS: Record<BundledLocale, Translations> = {
   fr,
   de,
   es,
-  pt
+  'pt-br': ptBR
 }
 
 export const BUNDLED_LOCALES = Object.keys(TRANSLATIONS) as readonly BundledLocale[]

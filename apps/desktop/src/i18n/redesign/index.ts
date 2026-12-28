@@ -39,7 +39,7 @@ export const REDESIGN_OVERLAYS: Record<BundledLocale, RedesignOverlay> = {
   fr: frRedesign,
   de: deRedesign,
   es: esRedesign,
-  pt: ptRedesign
+  'pt-br': ptRedesign
 }
 
 /** The slice of `overlay` whose keys `base` still shows exactly as `english` does. */
