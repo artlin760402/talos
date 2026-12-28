@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { atom } from 'nanostores'
+import { atom, computed } from 'nanostores'
 import { createElement, useMemo } from 'react'
 
 import { $workspaceIsPage } from '@/app/routes'
@@ -200,25 +200,16 @@ export function collectCurrentProvisionalChats(untitledLabel: string): SessionIn
   })
 }
 
-/** The current draft owner, subscribed to every input `resolveNewChatOwnerRoute`
- *  reads: the explicit agent route, the profile pick, the source captured with
- *  that pick (`$newChatConnectionId`), and the ambient gateway/profile. */
+/** The picker can move a draft between machines without changing its profile. Keep the
+ *  resolver's inputs on the store: React Compiler cannot see the atom reads inside it. */
+export const $draftOwner = computed(
+  [$newChatRoute, $newChatProfile, $newChatConnectionId, $activeGatewayProfile, $activeConnectionId],
+  (_route, picked, _connection, active) => ownerFromRoute(resolveNewChatOwnerRoute(), picked || active)
+)
+
+/** `$draftOwner` for a component that shows who owns the draft. */
 export function useDraftOwner(): DraftOwner {
-  const route = useStore($newChatRoute)
-  const newChatProfile = useStore($newChatProfile)
-  const newChatConnection = useStore($newChatConnectionId)
-  const activeProfile = useStore($activeGatewayProfile)
-  const activeConnection = useStore($activeConnectionId)
-
-  return useMemo(() => {
-    // These subscribed values all feed `resolveNewChatOwnerRoute()`; naming
-    // them here keys the memo on an intent the resolver reads without params.
-    void route
-    void newChatConnection
-    void activeConnection
-
-    return ownerFromRoute(resolveNewChatOwnerRoute(), newChatProfile || activeProfile)
-  }, [activeConnection, activeProfile, newChatConnection, newChatProfile, route])
+  return useStore($draftOwner)
 }
 
 /** The main draft's folder, computed FROM the subscribed values: the React

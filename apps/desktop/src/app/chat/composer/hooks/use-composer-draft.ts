@@ -52,6 +52,7 @@ import {
 import {
   ackComposerInsert,
   type ComposerInsertMode,
+  type ComposerTarget,
   focusComposerInput,
   getActiveComposer,
   markActiveComposer,
@@ -59,6 +60,7 @@ import {
   onComposerFocusRequest,
   onComposerInsertRefsRequest,
   onComposerInsertRequest,
+  onComposerReplaceDraftRequest,
   releaseActiveComposer,
   takeUnclaimedTypedChars
 } from '../focus'
@@ -114,6 +116,98 @@ function noteAttachmentsNotRestored(retry: ComposerDraftRetry | undefined) {
       persistent: true
     })
   }
+}
+
+interface ComposerDraftBusArgs {
+  activeQueueSessionKeyRef: RefObject<string | null>
+  draftRef: RefObject<string>
+  editorRef: RefObject<HTMLDivElement | null>
+  inputDisabled: boolean
+  paintDraft: (next: string, focus?: boolean, preserveFocusedCaret?: boolean) => void
+  sessionIdRef: RefObject<string | null | undefined>
+  syncDraftFromEditor: (typing?: boolean, editor?: HTMLDivElement | null) => string
+  target: ComposerTarget
+}
+
+/** Draft read/write bus (plugin SDK `host.composer`) and guarded starter-draft replacement.
+ *  Reads answer the live DOM text; writes go through `paintDraft` so DOM, `draftRef` and AUI stay synced. */
+function useComposerDraftBus({
+  activeQueueSessionKeyRef,
+  draftRef,
+  editorRef,
+  inputDisabled,
+  paintDraft,
+  sessionIdRef,
+  syncDraftFromEditor,
+  target
+}: ComposerDraftBusArgs) {
+  useEffect(() => {
+    if (inputDisabled) {
+      return undefined
+    }
+
+    const offDraft = onComposerDraftRequests(
+      {
+        getIds: () => {
+          const ids = [sessionIdRef.current, activeQueueSessionKeyRef.current].filter((id): id is string => Boolean(id))
+
+          return ids.length ? ids : [freshDraftScope()]
+        },
+        isActive: () => getActiveComposer('draft') === target
+      },
+      {
+        read: () => {
+          const editor = editorRef.current
+
+          return editor ? composerPlainText(editor) : draftRef.current
+        },
+        write: text => {
+          const editor = editorRef.current
+
+          if (!editor || !editor.isConnected) {
+            return false
+          }
+
+          paintDraft(text)
+
+          return true
+        }
+      }
+    )
+
+    const offReplace = onComposerReplaceDraftRequest(detail => {
+      if (detail.claimed || detail.target !== target) {
+        return
+      }
+      const editor = editorRef.current
+      if (!editor || !editor.isConnected || isElementInHiddenPane(editor)) {
+        return
+      }
+      detail.claimed = true
+      const current = sanitizeComposerInput(composerPlainText(editor)).trim()
+      if (detail.allowedCurrent && current && !detail.allowedCurrent.has(current)) {
+        detail.ok = false
+        syncDraftFromEditor(false, editor)
+        return
+      }
+      paintDraft(detail.text)
+      detail.ok = true
+    })
+
+    return () => {
+      offDraft()
+      offReplace()
+    }
+  }, [
+    activeQueueSessionKeyRef,
+    draftRef,
+    editorRef,
+    inputDisabled,
+    paintDraft,
+    sessionIdRef,
+    syncDraftFromEditor,
+    target
+  ])
 }
 
 /**
@@ -465,54 +559,6 @@ export function useComposerDraft({
     return retry
   }
 
-  // Draft read/write bus (plugin SDK `host.composer`): answer for the sessions
-  // this composer owns — the runtime id, the queue/stored key (tiles run with
-  // sessionId = their stored id; the primary's queue key is the resolved
-  // stored id), so a plugin addressing either identity reaches this surface.
-  // Reads answer the live DOM text (the stash lags by the persist debounce);
-  // writes go through paintDraft — the app's own programmatic-draft path, so
-  // `@`-ref / `/` tokens hydrate as chips like official paste.
-  useEffect(() => {
-    if (inputDisabled) {
-      return undefined
-    }
-
-    return onComposerDraftRequests(
-      {
-        getIds: () => {
-          const ids = [sessionIdRef.current, activeQueueSessionKeyRef.current].filter((id): id is string => Boolean(id))
-
-          // A surface with no session yet IS the new-chat draft (the stash keys
-          // it by the fresh-draft key); once one opens, the new-chat draft
-          // belongs elsewhere.
-          return ids.length ? ids : [freshDraftScope()]
-        },
-        isActive: () => getActiveComposer('draft') === target
-      },
-      {
-        read: () => {
-          const editor = editorRef.current
-
-          return editor ? composerPlainText(editor) : draftRef.current
-        },
-        write: text => {
-          const editor = editorRef.current
-
-          // Hidden keep-alive panes still answer: multi-session plugins route
-          // to a specific session's composer, and paintDraft never steals the
-          // caret of a non-visible surface.
-          if (!editor || !editor.isConnected) {
-            return false
-          }
-
-          paintDraft(text)
-
-          return true
-        }
-      }
-    )
-  }, [inputDisabled, paintDraft, target])
-
   const loadIntoComposer = (text: string, attachments: ComposerAttachment[], preserveFocusedCaret = false) => {
     // Diagnostic breadcrumb for #59305-class reports: identifies WHAT kind of
     // state got restored into the composer (session switch, queue-edit
@@ -659,6 +705,17 @@ export function useComposerDraft({
     },
     [storeWriter]
   )
+
+  useComposerDraftBus({
+    activeQueueSessionKeyRef,
+    draftRef,
+    editorRef,
+    inputDisabled,
+    paintDraft,
+    sessionIdRef,
+    syncDraftFromEditor,
+    target
+  })
 
   // Imperative draft sync — the spine of the "work only when work is to be
   // performed" model. Subscribing to the composer runtime directly (not
