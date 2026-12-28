@@ -412,6 +412,17 @@ const AssistantMessageBody: FC<AssistantMessageProps & { collapsedNotice?: null 
   )
 }
 
+type ThreadCopy = ReturnType<typeof useI18n>['t']['assistant']['thread']
+
+/** The stopped mark names who stopped the reply: no cause is the user's own Stop. */
+function stoppedLabel(copy: ThreadCopy, cause: string | undefined): string {
+  if (!cause) {
+    return copy.responseStopped
+  }
+
+  return cause === 'gateway_shutdown' ? copy.responseStoppedByRestart : copy.responseStoppedByHermes
+}
+
 const StoppedNotice: FC = () => {
   const { t } = useI18n()
   const view = useSessionView()
@@ -430,6 +441,12 @@ const StoppedNotice: FC = () => {
     return s.message.metadata?.custom?.interrupted === true ? 'stopped' : null
   })
 
+  const stopCause = useAuiState(s => {
+    const cause = s.message.metadata?.custom?.stopCause
+
+    return typeof cause === 'string' ? cause : undefined
+  })
+
   if (!mark) {
     return null
   }
@@ -444,7 +461,7 @@ const StoppedNotice: FC = () => {
       ) : (
         <Loader2Icon aria-hidden className="size-3 animate-spin motion-reduce:animate-none" />
       )}
-      {mark === 'stopped' ? t.assistant.thread.responseStopped : t.assistant.thread.responseContinuing}
+      {mark === 'stopped' ? stoppedLabel(t.assistant.thread, stopCause) : t.assistant.thread.responseContinuing}
     </div>
   )
 }
