@@ -14,6 +14,8 @@ Image-too-large / HTTP 413 recovery (reached through the agent's
 - ``compute_payload_image_target_bytes`` / ``parse_payload_limit_bytes``: 413 per-image budget.
 - ``record_shrunk_image_replacements`` / ``apply_cached_image_shrinks``: route-scoped reuse of
   shrunk bytes across tool-loop iterations without mutating canonical history.
+- ``shrink_and_cache_image_parts`` also records each image's original size, which
+  ``agent.compaction.scale_notes`` discloses in the built request.
 
 Also re-exports the per-image token cost (``agent.compaction.context_accounting``), priced by the provider.
 """
@@ -33,6 +35,7 @@ from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any, Optional
 
+from agent.compaction.scale_notes import record_image_scales
 from agent.image_eviction_policy import (
     images_all_within_many_image_limit,
     latched_retire_count,
@@ -597,13 +600,12 @@ def apply_cached_image_shrinks(agent: Any, api_messages: list[Any]) -> int:
 def shrink_and_cache_image_parts(agent: Any, api_messages: list[Any], **shrink_kwargs: Any) -> bool:
     """Invoke ``agent._try_shrink_image_parts_in_messages`` and record replacements per route."""
     before_urls = snapshot_image_urls(api_messages)
-    if not agent._try_shrink_image_parts_in_messages(api_messages, **shrink_kwargs):
+    accepted = agent._try_shrink_image_parts_in_messages(api_messages, **shrink_kwargs)
+    replacements = collect_image_url_replacements(before_urls, api_messages)
+    record_image_scales(agent, replacements)  # a rejected pass has still re-encoded parts of the request
+    if not accepted:
         return False
-    record_shrunk_image_replacements(
-        agent,
-        collect_image_url_replacements(before_urls, api_messages),
-        active_urls=before_urls.values(),
-    )
+    record_shrunk_image_replacements(agent, replacements, active_urls=before_urls.values())
     return True
 
 

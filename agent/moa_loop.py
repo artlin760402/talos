@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from agent.auxiliary_client import call_llm
+from agent.compaction.scale_notes import annotate_for_adapter
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import DATA_USE
 from agent.moa_accounting import has_token_usage, positive_finite_usd, retire_moa_facade
@@ -1260,6 +1261,9 @@ class MoAChatCompletions:
         agg_runtime = _slot_runtime(aggregator)
         agg_messages, tools = self._plan_aggregator_cache(
             prepared["messages"], api_kwargs.get("tools"), prepared.get("guidance"), agg_runtime
+        )
+        agg_messages = annotate_for_adapter(
+            getattr(self, "_agent", None), agg_messages, api_mode=agg_runtime.get("api_mode") or "", tools=tools,
         )
         # The prompt-cache clock reads the resolved destination and the payload actually sent, not the
         # configured slot (which has no base_url/api_mode) or the virtual preset's request.

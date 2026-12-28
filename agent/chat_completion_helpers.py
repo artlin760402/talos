@@ -46,6 +46,7 @@ from agent.request_compat import apply_stream_policy, request_compat_inputs, res
 from agent.model_metadata import is_local_endpoint
 from agent.usage_pricing import has_chat_usage_counts
 from agent.audio_eviction_policy import prepare_audio_for_route
+from agent.compaction.scale_notes import annotate_request
 from agent.process_transport import waits_like_local
 from session_rules.turns import _IMAGE_PART_TYPES, flatten_message_text
 from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
@@ -1495,16 +1496,13 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
 
 
 def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = None) -> dict:
-    """Build the keyword arguments dict for the active API mode.
-
-    Wraps the per-api_mode builder so the conversation-affinity headers (OpenCode's
-    ``x-opencode-session``, a custom provider's opt-in ``session_affinity_header``) ride on
-    every request regardless of transport (chat_completions / codex_responses /
-    anthropic_messages). No-op for every other provider.
+    """Build the keyword arguments dict for the active API mode. Every transport's request gets the
+    conversation-affinity headers (OpenCode's ``x-opencode-session``, a custom provider's opt-in
+    ``session_affinity_header``; no-op elsewhere) and the scale notes of re-encoded images.
     """
     from agent.opencode_affinity import merge_session_affinity_headers
 
-    kwargs = _build_api_kwargs_for_mode(agent, api_messages, tools_for_api)
+    kwargs = annotate_request(agent, _build_api_kwargs_for_mode(agent, api_messages, tools_for_api))
     return merge_session_affinity_headers(
         kwargs,
         getattr(agent, "provider", None),
