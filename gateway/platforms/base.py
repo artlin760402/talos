@@ -23,6 +23,7 @@ from hermes_dir_acl import make_user_dir, unusable_dir_remedy
 from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_error, env_proxy_for_redaction, safe_proxy_url_for_log, safe_url_for_log
 from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
+from gateway.platforms.media_list_tags import expand_media_list_tags
 from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
 from gateway.run_plugin_rewire import snapshot_platform_factories, wire_platform_handlers
 from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
@@ -1370,7 +1371,7 @@ def _strip_media_tag_directives(text: str) -> str:
     """
     if not text or not _has_media_directives(text):
         return text
-    cleaned = text.replace("[[audio_as_voice]]", "").replace("[[as_document]]", "")
+    cleaned = expand_media_list_tags(text.replace("[[audio_as_voice]]", "").replace("[[as_document]]", ""), _mask_media_scan_text)
     return _delete_spans(cleaned, _deliverable_tag_spans(cleaned))
 
 
@@ -3037,7 +3038,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     def _mask_json_string_media(content: str) -> str:
         """Blank ``MEDIA:<bare-path>`` tags inside JSON string *values* (stored tool-result text
         like ``{"result": "MEDIA:/x/stale.png"}``) so they are never re-delivered. Only
-        value-context strings (``:,{[`` before the ``"``) and bare paths (``/``, ``~/``, ``X:\\``)
+        value-context strings (``:,{[`` before the ``"``) and bare paths (``/``, ``~/``, ``X:\\``) or arrays
         count; ``MEDIA:"..."`` quoted tags and line-start/prose tags are untouched. Offsets
         preserved.
 
@@ -3051,7 +3052,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         # quote.
         spans = [
             m.span(1) for m in re.finditer(r'(?<=[:,{\[])\s*"((?:[^"\\\n]|\\.)*)"', content)
-            if re.search(r'MEDIA:\s*(?:~/|/|[A-Za-z]:[/\\])', m.group(1))]
+            if re.search(r'MEDIA:\s*(?:\[|~/|/|[A-Za-z]:[/\\])', m.group(1))]
         return _blank_spans(content, spans)
 
     @staticmethod
@@ -3060,7 +3061,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         ``([(path, is_voice), ...], cleaned)``. Both directives are message-global;
         ``[[as_document]]`` (unmodified sendDocument for large images) is detected by dispatch sites
         on the ORIGINAL response and only stripped here."""
-        media = []
+        media, content = [], expand_media_list_tags(content, _mask_media_scan_text)
         has_voice_tag = "[[audio_as_voice]]" in content
         cleaned = content.replace("[[audio_as_voice]]", "").replace("[[as_document]]", "")
         # Scan a masked copy so example/stored MEDIA paths (code, quotes, JSON values) are never
@@ -3087,8 +3088,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 _add(path if "\x00" in path else os.path.expanduser(path))
         for _, safe_path, _ in _extensionless_media_matches(scan_content):
             _add(safe_path)
-        # Locate tag spans on a masked copy, delete them from the unmasked text (protected spans
-        # survive).
+        # Locate tag spans on a masked copy, delete them from the unmasked text (protected spans survive).
         if media or dropped_nul:
             spans = _deliverable_tag_spans(cleaned)
             if spans:
