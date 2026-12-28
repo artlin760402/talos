@@ -690,6 +690,8 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
     kernel32 = ctypes.windll.kernel32
     available = ctypes.c_ulong(0)
     idle_after_exit = 0
+    # Wait after an empty look: short after output, because a full pipe blocks the writer.
+    pause = waited = 0.1
     while True:
         if stop is not None and stop.is_set():
             return
@@ -707,12 +709,20 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
             if not chunk:
                 return
             output.append(decoder.decode(chunk))
-            idle_after_exit = 0
+            idle_after_exit, pause = 0, 0.005
             continue
-        if proc.poll() is not None:
-            idle_after_exit += 1
-            if idle_after_exit >= 3:
-                return
+        if proc.poll() is None:
+            time.sleep(pause)
+            waited, pause = pause, min(pause * 2, 0.1)
+            continue
+        if waited < 0.1:
+            # Complete a full pause, so a background child gets as long to print as before.
+            time.sleep(0.1 - waited)
+            waited = 0.1
+            continue
+        idle_after_exit += 1
+        if idle_after_exit >= 3:
+            return
         time.sleep(0.1)
 
 
