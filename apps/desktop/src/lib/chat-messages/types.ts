@@ -37,7 +37,11 @@ export interface TimelinePartMetadata {
   sourceRowArchived?: true
   /** Physical session the source row belongs to; a rotated compression lineage spans several. */
   sourceSessionId?: string
-  /** Durable `messages.id` of the stored tool-result row when hydrated as a truncated preview. */
+  /** Producer id when repeated calls needed distinct renderer keys. */
+  storedToolCallId?: string
+  /** A legacy result without a row id joined at this reply and call, for repeat tail reads only. */
+  legacyResultAnchor?: string
+  /** Durable `messages.id` of the stored tool result, including a non-truncated one. */
   resultRowId?: number
   /** True when the backend truncated this tool result to a bounded preview (`tool_preview_chars`). */
   resultTruncated?: boolean
