@@ -37,6 +37,7 @@ import { $portalReadingWidth, PORTAL_READING_WIDTHS, setPortalReadingWidth } fro
 import { $profiles, normalizeProfileKey } from '@/store/profile'
 import { $reactionsEnabled, setReactionsEnabled } from '@/store/reactions-enabled'
 import { $reasoningCollapsedByDefault, setReasoningCollapsedByDefault } from '@/store/reasoning-disclosure'
+import { $keepReplyStart, setKeepReplyStart } from '@/store/reply-start'
 import { $sessionListDensity, type SessionListDensity, setSessionListDensity } from '@/store/session-list-density'
 import { usePortalShell } from '@/store/shell-variant'
 import { $tabStripDefault, setTabStripDefault, type TabStripDefault } from '@/store/tabstrip-prefs'
@@ -1147,6 +1148,22 @@ function CollapseThinkingRow({ copy }: RowProps) {
   )
 }
 
+function KeepReplyStartRow({ copy }: RowProps) {
+  const { t } = useI18n()
+  const a = t.settings.appearance
+  const keep = useStore($keepReplyStart)
+
+  return (
+    <ToggleRow
+      checked={keep}
+      description={copy?.[1] ?? a.keepReplyStartDesc}
+      id={settingElementId(ids.keepReplyStart)}
+      label={copy?.[0] ?? a.keepReplyStartTitle}
+      onChange={setKeepReplyStart}
+    />
+  )
+}
+
 function LinkPreviewsRow({ copy }: RowProps) {
   const { t } = useI18n()
   const a = t.settings.appearance
@@ -1194,6 +1211,7 @@ function AppearanceChatInteractionSettings() {
       <ToolCallsRow />
       <HideCodeDiffsRow />
       <CollapseThinkingRow />
+      <KeepReplyStartRow />
       <LinkPreviewsRow />
     </>
   )
@@ -1443,6 +1461,7 @@ export function AppearanceAdvancedSettings() {
           <ToolCallsRow copy={copy.toolCalls} />
           <HideCodeDiffsRow copy={copy.hideCodeDiffs} />
           <CollapseThinkingRow copy={copy.collapseThinking} />
+          <KeepReplyStartRow copy={copy.keepReplyStart} />
           <LinkPreviewsRow copy={copy.linkPreviews} />
           <ReactionsRow copy={copy.reactions} />
           {!portal && <VibeHeartsRow copy={copy.vibeHearts} />}
