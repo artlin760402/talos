@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 from agent.proxy_bypass import is_loopback_host
 from agent.bedrock_service_tiers import BEDROCK_ULTRAFAST_ROUTES, bedrock_fast_mode_overrides
+from hermes_cli.models_fast_regions import provider_tier_gate
 from hermes_cli.models_process_fingerprint import drop_outdated_catalog_memo, plugin_settings_identity, process_catalog_identity
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.urllib_security import open_credentialed_url
@@ -1215,10 +1216,10 @@ def model_supports_fast_mode(model_id: Optional[str], *, provider: Optional[str]
     from agent.model_metadata import is_grok_46_family
     if model_id in BEDROCK_ULTRAFAST_ROUTES:
         return normalize_provider(provider) == "bedrock" and bedrock_fast_mode_overrides(model_id, base_url, "ultrafast") is not None
-    return (
-        _is_anthropic_fast_model(model_id)
-        or _is_openai_fast_model(model_id)
-        or is_grok_46_family(str(model_id or "")))
+    if (gate := provider_tier_gate(provider, bedrock=False)) is not None:
+        return gate(model_id, base_url, None) is not None
+    return (_is_anthropic_fast_model(model_id) or _is_openai_fast_model(model_id)
+            or is_grok_46_family(str(model_id or "")))
 
 
 def _is_anthropic_fast_model(model_id: Optional[str]) -> bool:
@@ -1262,10 +1263,9 @@ def resolve_fast_mode_overrides(
     model_id: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None,
     tier: Optional[str] = None,
 ) -> dict[str, Any] | None:
-    """Route/model-gated fast overrides for /fast and bounded windows; None if unsupported.
-    Ultrafast never silently downgrades to Priority. Bedrock has its own capability matrix."""
-    if normalize_provider(provider) == "bedrock":
-        return bedrock_fast_mode_overrides(model_id, base_url, tier)
+    """Route/model-gated tier overrides or None; Bedrock and plugin tier gates answer for their own route."""
+    if (gate := provider_tier_gate(provider)) is not None:
+        return gate(model_id, base_url, tier)
     if not model_supports_fast_mode(model_id):
         return None
     if (provider or base_url) and not _fast_mode_route_supported(model_id, provider, base_url, tier):
