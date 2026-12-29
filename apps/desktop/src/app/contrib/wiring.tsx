@@ -93,7 +93,7 @@ import type { SessionInfo } from '@/types/hermes'
 import { closeWorkspaceTab } from '../chat/close-tab'
 import { requestComposerInsert } from '../chat/composer/focus'
 import { useComposerActions } from '../chat/hooks/use-composer-actions'
-import { openNewSessionTab as openNewSessionTabAction, openNewSessionTabFor } from '../chat/new-session-tab'
+import { openNewChatTab, openNewSessionTab as openNewSessionTabAction, openNewSessionTabFor } from '../chat/new-session-tab'
 import { PortalCreateProjectDialog } from '../chat/sidebar/portal/portal-create-project-dialog'
 import { type NewSessionOwner, newSessionOwnerRoute } from '../chat/sidebar/projects/gateway-project-rows'
 import { CommandPalette } from '../command-palette'
@@ -868,6 +868,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     getRouteToken,
     handleSkinCommand,
     openMemoryGraph: openStarmap,
+    openNewChatTab: target => openNewChatTab(openNewSessionTile, target),
     openPickedSession: (id, row) => openSessionFromPicker(id, navigate, 'in-place', row),
     refreshSessions,
     requestGateway,
