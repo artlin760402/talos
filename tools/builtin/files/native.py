@@ -10,10 +10,14 @@ turns both off).  Semantics mirror the shell scripts they replace; anything they
 import contextlib
 import hashlib
 import os
+import re
 import secrets
 import stat
 import subprocess
+import sys
 from typing import Optional
+
+from terminal_backends.local import msys_drive_to_windows
 
 _UTF8_BOM = b"\xef\xbb\xbf"
 # What both write lanes say after a directory target's path.
@@ -126,4 +130,14 @@ def sha256_of(path: str) -> Optional[str]:
     return digest.hexdigest()
 
 
-__all__ = ["DIRECTORY_TARGET_ERROR", "atomic_write", "probe", "read_capped", "sha256_of"]
+__all__ = ["DIRECTORY_TARGET_ERROR", "atomic_write", "probe", "read_capped", "sha256_of", "windows_host_path"]
+
+
+def windows_host_path(path: str) -> str | None:
+    """*path* as an absolute Windows path, or None when it is ambiguous or native reads are turned off."""
+    if sys.platform != "win32":
+        return None
+    if os.environ.get("HERMES_NATIVE_FILE_READ", "1").strip().lower() in ("0", "false", "no", "off"):
+        return None
+    full = msys_drive_to_windows(path)
+    return full if re.match(r"^[A-Za-z]:[\\/]", full) and not os.path.isreserved(full) else None
