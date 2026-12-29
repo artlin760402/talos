@@ -63,12 +63,22 @@ export function CatalogSourceBadge({ source, label, onSource, selected }: Catalo
   )
 }
 
+interface CatalogHeaderMetaProps extends Pick<CatalogSourceBadgeProps, 'onSource' | 'selected'> {
+  entry: CatalogEntry
+  sourceLabel?: string
+}
+
 /** Source and version, leading the card footer. Stars sit opposite them. */
-export function CatalogHeaderMeta({ entry }: { entry: CatalogEntry }) {
+export function CatalogHeaderMeta({ entry, sourceLabel, onSource, selected }: CatalogHeaderMetaProps) {
   return (
     <span className="flex min-w-0 items-center justify-start gap-1">
       {entry.source && (
-        <CatalogSourceBadge label={entry.provider?.label ?? catalogLabel(entry.source)} source={entry.source} />
+        <CatalogSourceBadge
+          label={sourceLabel ?? entry.provider?.label ?? catalogLabel(entry.source)}
+          onSource={onSource}
+          selected={selected}
+          source={entry.source}
+        />
       )}
       {entry.updateAvailable && <CatalogUpdateBadge />}
       {entry.version && (
