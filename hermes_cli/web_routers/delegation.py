@@ -174,7 +174,7 @@ def _clean_model_option(index: int, entry: dict, stored: dict[str, dict],
         except ValueError:
             parsed = None
         if parsed is None or (parsed and parsed not in STATIC_TIERS):
-            raise _bad_request(f"{label}: unknown service tier {tier!r}. Use normal, fast or ultrafast.")
+            raise _bad_request(f"{label}: unknown service tier {tier!r}. Use normal, fast, ultrafast or flex.")
         row["service_tier"] = tier
     if isinstance(entry.get("fallback_providers"), list):
         row["fallback_providers"] = entry["fallback_providers"]

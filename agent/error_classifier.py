@@ -1437,8 +1437,8 @@ def _status_429(c: _Ctx) -> Verdict:
     # A structured wall code is decisive (LiteLLM's ``terminal_quota_exhausted``); _by_error_code never sees a 429's.
     if c.code in _BILLING_ERROR_CODES or c.code in _DETAIL_WALL_CODES.values():
         return _ERROR_CODE_VERDICTS[c.code]
-    # Z.AI/Zhipu reuse 429 for server-wide overload: back off on the same key (#14038).
-    if any(p in c.msg for p in _OVERLOADED_PATTERNS):
+    # Z.AI/Zhipu reuse 429 for server-wide overload, OpenAI for Flex capacity: back off on the same key (#14038).
+    if c.code == "flex_unavailable" or any(p in c.msg for p in _OVERLOADED_PATTERNS):
         return _V_OVERLOADED
     # OpenRouter-wrapped upstream 429: the key is healthy — fall back, don't bench.
     if _is_openrouter_upstream_error(c.body, c.provider_slug):
