@@ -5,6 +5,7 @@
 - ``judge_route``: binds an agent's own model route around a judge call that runs between its turns.
 - ``kanban_loop``: the kanban worker goal loop (a goal-mode worker driven turn by turn until it
   finishes its card), judged by ``manager``'s judge.
+- ``parked``: what a failed turn does to a goal, and which waits are over.
 - ``rotation``: a judged goal or loop write that raced a rotating compression lands on the continuation.
 """
 from hermes_cli.goals.judge_route import judge_on_agent_route
@@ -43,6 +44,7 @@ from hermes_cli.goals.manager import (
     run_gate,
     save_goal,
 )
+from hermes_cli.goals.parked import list_resumable_goals
 
 __all__ = [
     "BLOCKED_VERDICTS",
@@ -71,6 +73,7 @@ __all__ = [
     "judge_on_agent_route",
     "last_user_message_content",
     "last_user_message_from_db",
+    "list_resumable_goals",
     "load_goal",
     "migrate_goal_to_session",
     "parse_contract",
