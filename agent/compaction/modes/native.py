@@ -1080,6 +1080,8 @@ def _compress_context_via_codex_app_server(
         agent, emit_client_status=True,
         persist_activity=compaction_persists_session_activity(agent, attempt_seed.get("trigger_source")),
     ).start()
+    from agent.turn_usage import job_capture
+    capture = job_capture.set(None)  # compaction shares the turn's callbacks but is not the job's output or usage
     try:
         result = codex_session.compact_thread()
     except BaseException as exc:
@@ -1087,6 +1089,8 @@ def _compress_context_via_codex_app_server(
         # Same class shape as the Hermes route's raising exits; the caller still gets the original error.
         _record("aborted", f"exception:{type(exc).__name__}")
         raise
+    finally:
+        job_capture.reset(capture)
     failed = bool(result.interrupted or result.error)
     _activity_heartbeat.stop("context compression failed" if failed else "context compression completed")
     if result.should_retire:
@@ -1107,7 +1111,7 @@ def _compress_context_via_codex_app_server(
         # price or codex's post-install estimate (inputTokens=0). Account it, but leave the verdict to the
         # next real turn; only a ContextEngine declares update_from_response.
         if isinstance(agent.context_compressor, ContextEngine):
-            _record_codex_app_server_usage(agent, result, messages=messages, adjudicate=False)
+            _record_codex_app_server_usage(agent, result, messages=messages, adjudicate=False, report_job_usage=False)
     _reset_read_dedup_caches(task_id, session_id=agent.session_id or "", agent=agent)
     _codex_logger.info(
         "codex app-server compaction done: session=%s thread=%s turn=%s", _sid,
