@@ -228,7 +228,9 @@ export async function desktopSessionCreateParams(
             ? { model: selection.model, ...(selection.provider ? { provider: selection.provider } : {}) }
             : {}),
           ...(selection.effort ? { reasoning_effort: selection.effort } : {}),
-          fast: selection.fast,
+          // No speed in the composer (unset, or a profile tier it cannot render) sends none,
+          // so the profile's own tier rides: `fast: false` pins Normal over it.
+          ...(selection.serviceTier || selection.fast ? { fast: selection.fast } : {}),
           // Only Ultrafast needs the tier: `fast` already pins Priority/normal, and a
           // pre-Ultrafast backend rejects the field (createGatewaySession drops it).
           ...(selection.serviceTier === 'ultrafast' ? { service_tier: 'ultrafast' } : {})
