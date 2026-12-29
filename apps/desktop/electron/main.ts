@@ -303,6 +303,7 @@ import {
   stopFind
 } from './find-in-page'
 import { createFirstRunSetupGate, type LocalSetupKind, reachesEveryWindow } from './first-run-setup-gate'
+import { createForcedLocalBackendDialer } from './forced-local-backend'
 import { registerFsIpc } from './fs-ipc'
 import { directoryExists, fileExists, isGitCheckout, resolveVersionRoot } from './fs-probes'
 import { type ConnectionsChange, createDesktopGatewayConnectionsStore, type RegistrySnapshots } from './gateway-connections-store'
@@ -459,6 +460,7 @@ import { LEGACY_OAUTH_PARTITION, legacyJarHostShared, resolveOauthPartition } fr
 import {
   asUserWake,
   canShowInteractiveOauthLogin,
+  isUserWake,
   mintGatewayWsTicketWithRetries,
   requestWithOauthFallback,
   withoutInteractiveOauthLogin
@@ -9431,9 +9433,11 @@ async function ensureBackend(
   return connection
 }
 
-const registryLocalBackendDeps: RegistryLocalBackendDeps<PoolEntry> = {
-  assertCanStart: key => profileDeletionGate.assertCanStart(key), backendPool, delegate: ensureBackend,
-  dialForcedLocal: dialPoolBackend, globalRemote: globalRemoteActive, logSpawnFailure: logPoolSpawnFailure, newEntry: newPoolEntry,
+const registryLocalBackendDeps: RegistryLocalBackendDeps = {
+  assertCanStart: key => profileDeletionGate.assertCanStart(key), delegate: ensureBackend, globalRemote: globalRemoteActive,
+  dialForcedLocal: createForcedLocalBackendDialer({ pool: backendPool,
+    start: (profile, entry, poolKey) => dialPoolBackend(profile, entry, { forceLocal: true, poolKey }),
+    onError: (profile, error) => logPoolSpawnFailure(`"${profile}" (forced-local)`, error) }),
   localProfileExists: raw => directoryExists(path.join(HERMES_HOME, 'profiles', raw.toLowerCase())),
   profileRemoteOverride: key => Boolean(profileHasRemoteOverride(key))
 }
@@ -9449,7 +9453,7 @@ async function ensureRegistryBackend(
   connectionId,
   profile,
   managedUpdateCorrelation = '',
-  opts: { authHost?: boolean; passive?: boolean; thisDeviceOnly?: boolean } = {}
+  opts: { authHost?: boolean; passive?: boolean; retryLocal?: boolean; thisDeviceOnly?: boolean } = {}
 ) {
   const passive = Boolean(opts.passive)
   const registry = readAvailableConnections()
@@ -9534,7 +9538,7 @@ async function ensureRegistryBackend(
   }
 
   if (source.kind === 'local') {
-    return ensureRegistryLocalBackend(registryLocalBackendDeps, profile, { authHost: opts.authHost, passive, thisDeviceOnly: opts.thisDeviceOnly })
+    return ensureRegistryLocalBackend(registryLocalBackendDeps, profile, { ...opts, passive, retryLocal: opts.retryLocal || isUserWake() })
   }
 
   const key = backendScopeKey(id, profile)
@@ -12731,7 +12735,7 @@ function createWindow(bootRenderer?: { index: string; missing: string[] } | null
   // shared (backendConnectionState), so the renderer's getConnection() joins
   // this in-flight boot instead of duplicating it; early boot-progress events
   // the renderer misses are recovered by its getBootProgress() pull on mount.
-  const startup = defaultRoute ? connectDesktopProfileRoute(defaultRoute) : startHermes()
+  const startup = defaultRoute ? connectDesktopProfileRoute(defaultRoute, undefined, false, defaultRoute.connectionId === LOCAL_CONNECTION_ID) : startHermes()
   startup.catch(error => rememberLog(error.stack || error.message))
 
   mainWindow.webContents.once('did-finish-load', () => {
@@ -12750,17 +12754,18 @@ ipcMain.handle('hermes:connection', withCloudSignInSentinel(withSshGatewayAttach
   return asUserWake(opts?.wake === true, () => connectDesktopProfileRoute(route, event.sender, desktopConnectionRequestInheritsPrimary(profile, source)))
 })))
 
-async function connectDesktopProfileRoute(route: DesktopProfileRoute, sender?: Electron.WebContents, inherits = false) {
+async function connectDesktopProfileRoute(route: DesktopProfileRoute, sender?: Electron.WebContents, inherits = false, retryLocal = false) {
   // Coalesce concurrent renderer dials for one profile scope (#90812): the
   // renderer-side reconnect lock is per-window, so two windows waking at once
   // both land here. The claim key mirrors ensureBackend()'s own profile
   // normalization so every spelling of the primary coalesces onto one dial.
   const inheritsPrimary = !route.connectionId && inherits
-  const scopeKey = primaryDialClaimKey(backendDialKey(route.connectionId, route.profile), inheritsPrimary)
+  const retry = retryLocal || isUserWake()
+  const scopeKey = primaryDialClaimKey(backendDialKey(route.connectionId, route.profile, retry), inheritsPrimary)
 
   const connection = await backendDialClaims.run(scopeKey, () =>
     route.connectionId
-      ? ensureRegistryBackend(route.connectionId, route.profile)
+      ? ensureRegistryBackend(route.connectionId, route.profile, '', { retryLocal })
       : ensureBackend(route.profile, { inheritsPrimary })
   )
 
@@ -12800,7 +12805,7 @@ ipcMain.handle('hermes:connection:for', withCloudSignInSentinel(withSshGatewayAt
   const registry = readDesktopConnectionsRegistry()
   const id = registryDialConnectionId(connectionId, registry.primary)
 
-  return asUserWake(payload?.wake === true, () => connectDesktopProfileRoute({ connectionId: id, profile: String(profile ?? '').trim() || 'default' }, event.sender))
+  return asUserWake(payload?.wake === true, () => connectDesktopProfileRoute({ connectionId: id, profile: String(profile ?? '').trim() || 'default' }, event.sender, false, id === LOCAL_CONNECTION_ID && payload?.retryLocal === true))
 })))
 
 const windowConnectionRoutes = new WindowConnectionRouteRegistry()
@@ -12901,7 +12906,7 @@ function revalidatePool(opts?: { force?: boolean; matchKey?: (poolKey: string) =
 function redialPoolBackendAfterResume(poolKey: string) {
   const { connectionId, profile } = parseBackendScopeKey(poolKey)
 
-  return backendDialClaims.run(poolKey, () =>
+  return backendDialClaims.run(backendDialKey(connectionId, profile), () =>
     connectionId ? ensureRegistryBackend(connectionId, profile) : ensureBackend(profile)
   )
 }

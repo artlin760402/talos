@@ -313,7 +313,7 @@ test.each(['electron-updater', 'microsoft-store'] as const)(
     const { normalizeRegistry } = await import('./connection-registry')
     expect(requestedConnectionMode(undefined)).toBe('local')
     expect(availableConnections(normalizeRegistry(null)).primary).toBe('local')
-    expect(backendDialKey('local', 'work')).toBe('work')
+    expect(backendDialKey('local', 'work')).not.toBe(backendDialKey(null, 'work'))
     await expect(start()).resolves.toEqual({ backend: 'runtime', kind: 'local' })
     expect(options.ensureLocalRuntime).toHaveBeenCalledWith({ kind: 'python' })
     await expect(host.startLocally('work', () => 'gateway')).resolves.toBe('gateway')
