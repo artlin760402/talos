@@ -9,6 +9,9 @@ import { type Translations, useI18n } from '@/i18n'
 import { CornerDownLeft, iconSize, Pencil, SteeringWheel } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import { isSteerableEntry, type QueuedPromptEntry } from '@/store/composer-queue'
+import { sentCardAttachments } from '@/store/pending-submissions'
+
+import { QueuedThumbs } from './queue-thumbs'
 
 interface QueuePanelProps {
   busy: boolean
@@ -27,12 +30,20 @@ interface QueuePanelProps {
   onSteerNow?: (id: string) => void
   /** True after an explicit halt: entries wait until resumed / sent / edited. */
   parked: boolean
+  /** The chat this queue belongs to: a sent picture is read from that chat's machine. */
+  sessionKey?: string
 }
 
-const entryPreview = (entry: QueuedPromptEntry, c: Translations['composer']) =>
+const entryPreview = (entry: QueuedPromptEntry, attachmentsCount: number, c: Translations['composer']) =>
   entry.displayKind === 'hidden'
     ? c.hiddenQueued
-    : (entry.displayText ?? entry.text).trim() || (entry.attachments.length > 0 ? c.attachmentOnly : c.emptyTurn)
+    : (entry.displayText ?? entry.text).trim() || (attachmentsCount > 0 ? c.attachmentOnly : c.emptyTurn)
+
+/** The files a card shows: its own, still on this computer, or the ones already sent to the chat's machine. */
+const cardFiles = (entry: QueuedPromptEntry, sessionKey?: string) =>
+  entry.attachments.length > 0
+    ? { attachments: entry.attachments }
+    : { attachments: sentCardAttachments(entry), sentTo: sessionKey }
 
 /** A preview long enough (or multiline enough) that two lines may still hide
  *  part of it — the entry gets an in-place expand/collapse toggle (#45664). */
@@ -48,7 +59,8 @@ export function QueuePanel({
   onResume,
   onSendNow,
   onSteerNow,
-  parked
+  parked,
+  sessionKey
 }: QueuePanelProps) {
   const { t } = useI18n()
   const c = t.composer
@@ -74,7 +86,8 @@ export function QueuePanel({
 
   const renderRow = (entry: QueuedPromptEntry) => {
     const isEditing = editingId === entry.id
-    const attachmentsCount = entry.attachments.length
+    const files = cardFiles(entry, sessionKey)
+    const attachmentsCount = files.attachments.length
     const [icon, tone] = entry.automatic ? ['robot', 'text-muted-foreground/75'] : ['comment', 'text-foreground/92']
 
     // Steer only surfaces where it can actually deliver: a live turn to
@@ -88,7 +101,7 @@ export function QueuePanel({
     // The owner died mid-turn and recovered this row as `unknown`: the
     // FIFO behind it is paused until someone acknowledges the loss.
     const lost = entry.serverStatus === 'unknown'
-    const preview = entryPreview(entry, c)
+    const preview = entryPreview(entry, attachmentsCount, c)
     const canExpand = shouldOfferExpandedPreview(preview)
     const isExpanded = expandedIds.has(entry.id)
 
@@ -153,6 +166,7 @@ export function QueuePanel({
             <div className="mt-0.5 flex items-center gap-1.5 text-[0.64rem] text-muted-foreground/75">
               {entry.automatic && <span>{c.queueAutomaticNote}</span>}
               {lost && <span data-slot="queue-lost-note">{c.queueLostNote}</span>}
+              <QueuedThumbs {...files} />
               {attachmentsCount > 0 && <span>{c.attachments(attachmentsCount)}</span>}
               {isEditing && (
                 <span className="text-[color-mix(in_srgb,var(--dt-composer-ring)_78%,var(--muted-foreground))]">

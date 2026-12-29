@@ -189,6 +189,7 @@ export function renderComposerQueueSlot({
         void steerQueuedNow(id)
       }}
       parked={queueParked}
+      sessionKey={activeQueueSessionKey}
     />
   ) : null
 
