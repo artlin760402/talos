@@ -1,9 +1,9 @@
 """Regression tests for the google-workspace review fixes."""
 import base64
+import email
+import email.policy
 import importlib.util
 import json
-import os
-import stat
 import sys
 import types
 from datetime import UTC, datetime, timedelta
@@ -42,6 +42,11 @@ def test_nested_multipart_body_unpadded(monkeypatch, tmp_path):
     assert api._extract_message_body(html_only) == "<b>h</b>"
     simple = {"payload": {"body": {"data": _b64("plain")}}}
     assert api._extract_message_body(simple) == "plain"
+    forward = {"payload": {"mimeType": "multipart/mixed", "parts": [
+        {"mimeType": "text/html", "body": {"data": _b64("<p>fyi</p>")}},
+        {"mimeType": "message/rfc822", "parts": [{"mimeType": "text/plain", "body": {"data": _b64("not mine")}}]},
+    ]}}
+    assert api._extract_message_body(forward) == "<p>fyi</p>"  # never another sender's text
 
 
 def _reply_args(**kw):
@@ -100,12 +105,16 @@ def test_drive_search_escapes_query(monkeypatch, tmp_path, capsys):
     assert fake.captured["q"] == "fullText contains 'O\\'Brien\\\\' and trashed = false"
 
 
-def test_drive_download_name_cannot_escape_cwd(monkeypatch, tmp_path):
+@pytest.mark.parametrize("name,saved_as", [
+    ("../../evil.sh", "evil.sh"),
+    pytest.param("a/D:evil.sh", "D_evil.sh", marks=pytest.mark.platforms("windows")),  # another drive
+])
+def test_drive_download_name_cannot_escape_cwd(monkeypatch, tmp_path, name, saved_as):
     api = _load("google_api", monkeypatch, tmp_path)
     work = tmp_path / "work"
     work.mkdir()
     monkeypatch.chdir(work)
-    fake = _FakeDrive("../../evil.sh")
+    fake = _FakeDrive(name)
     written = {}
 
     class _Req:
@@ -128,13 +137,14 @@ def test_drive_download_name_cannot_escape_cwd(monkeypatch, tmp_path):
     http.MediaIoBaseDownload = _Dl
     monkeypatch.setitem(sys.modules, "googleapiclient.http", http)
     api.drive_download(types.SimpleNamespace(file_id="F1", output=None, export_mime=None))
-    assert written["path"] == (work / "evil.sh").resolve()
+    assert written["path"] == (work / saved_as).resolve()
     assert not (tmp_path / "evil.sh").exists()
 
 
 @pytest.mark.parametrize("content,expected", [
-    ([{"endIndex": 1}, {"endIndex": 5}], "\nnew"),   # "old\n"
-    ([{"endIndex": 1}, {"endIndex": 2}], "new"),      # empty doc
+    ([{"endIndex": 1}, {"startIndex": 1, "endIndex": 5}], "\nnew"),   # "old\n"
+    ([{"endIndex": 1}, {"startIndex": 1, "endIndex": 2}], "new"),      # empty doc
+    ([{"endIndex": 1}, {"startIndex": 1, "endIndex": 5}, {"startIndex": 5, "endIndex": 6}], "new"),  # "old\n\n"
 ])
 def test_docs_append_starts_new_paragraph(monkeypatch, tmp_path, capsys, content, expected):
     api = _load("google_api", monkeypatch, tmp_path)
@@ -209,18 +219,11 @@ def test_revoke_cleans_up_expired_revoked_token(monkeypatch, tmp_path):
     import urllib.error
     import urllib.request
 
-    from google.oauth2.credentials import Credentials
-
-    def no_refresh(self, request):
-        raise AssertionError("revoke must not refresh first")
-
-    monkeypatch.setattr(Credentials, "refresh", no_refresh)
-
     def already_invalid(req, timeout=None):
         raise urllib.error.HTTPError(req.full_url, 400, "invalid_token", {}, io.BytesIO(b"{}"))
 
     monkeypatch.setattr(urllib.request, "urlopen", already_invalid)
-    assert setup.revoke() is not False
+    assert setup.revoke() is True
     assert not tok.exists()
 
 
@@ -279,3 +282,72 @@ def test_drive_download_does_not_follow_default_name_symlink(monkeypatch, tmp_pa
         api.drive_download(types.SimpleNamespace(file_id="F1", output=None, export_mime=None))
     assert exc.value.code == 1
     assert outside.read_text(encoding="utf-8") == "keep"
+
+
+def test_reply_keeps_the_address_of_a_non_ascii_name_readable(monkeypatch, tmp_path):
+    """Only the display name may be encoded; an encoded address reaches nobody."""
+    api = _load("google_api", monkeypatch, tmp_path)
+    original = {"payload": {"headers": [
+        {"name": "From", "value": '"Pérez, José" <jose@example.com>, Bob <bob@example.com>'}]}}
+    raw = api._build_reply_message(original, _reply_args()).as_bytes()
+    to = email.message_from_bytes(raw, policy=email.policy.default)["To"]
+    assert [(a.display_name, a.addr_spec) for a in to.addresses] == [
+        ("Pérez, José", "jose@example.com"), ("Bob", "bob@example.com")]
+
+
+def test_interrupted_default_download_can_be_retried(monkeypatch, tmp_path, capsys):
+    """The refuse-to-overwrite rule must not trip over our own partial file."""
+    api = _load("google_api", monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)
+    fake = _FakeDrive("big.bin")
+    fake.get_media = lambda **_kw: object()
+    monkeypatch.setattr(api, "build_service", lambda *_a, **_kw: fake)
+    network = iter([OSError("connection lost"), None])
+
+    class _Dl:
+        def __init__(self, fh, _req):
+            self.fh = fh
+
+        def next_chunk(self):
+            self.fh.write(b"x")
+            if error := next(network):
+                raise error
+            return None, True
+
+    http = types.ModuleType("googleapiclient.http")
+    http.MediaIoBaseDownload = _Dl
+    monkeypatch.setitem(sys.modules, "googleapiclient", types.ModuleType("googleapiclient"))
+    monkeypatch.setitem(sys.modules, "googleapiclient.http", http)
+    args = types.SimpleNamespace(file_id="F1", output=None, export_mime=None)
+    with pytest.raises(OSError, match="connection lost"):
+        api.drive_download(args)
+    api.drive_download(args)
+    assert (tmp_path / "big.bin").read_bytes() == b"x"
+
+
+@pytest.mark.parametrize("content,revoked", [
+    ("{not json", None),
+    (json.dumps({"token": "", "refresh_token": ""}), None),
+    (json.dumps({"token": "AT"}), b"token=AT"),  # no refresh token was granted
+])
+def test_revoke_removes_a_damaged_or_incomplete_token_file(monkeypatch, tmp_path, content, revoked):
+    setup = _load("setup", monkeypatch, tmp_path)
+    for path in (setup.TOKEN_PATH, setup.PENDING_AUTH_PATH):
+        path.write_text(content, encoding="utf-8")
+    monkeypatch.setattr(setup, "_ensure_deps", lambda: None)
+    import urllib.request
+    sent = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: sent.append(req.data))
+    assert setup.revoke() is True
+    assert sent == ([revoked] if revoked else [])
+    assert not setup.TOKEN_PATH.exists() and not setup.PENDING_AUTH_PATH.exists()
+
+
+@pytest.mark.parametrize("content", [b"{not json", b"\xff\xfe{", b'{"token": "AT", "expiry": "soon"}'])
+def test_bridge_reports_an_unreadable_token_file(monkeypatch, tmp_path, capsys, content):
+    br = _load("gws_bridge", monkeypatch, tmp_path)
+    br.get_token_path().write_bytes(content)
+    with pytest.raises(SystemExit) as exc:
+        br.get_valid_token()
+    assert exc.value.code == 1
+    assert "corrupt" in capsys.readouterr().err

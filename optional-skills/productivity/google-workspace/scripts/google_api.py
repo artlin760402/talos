@@ -30,6 +30,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone, UTC
 from email.mime.text import MIMEText
+from email.utils import formataddr, getaddresses
 from pathlib import Path
 
 # Ensure sibling modules (_hermes_home) are importable when run standalone.
@@ -150,6 +151,8 @@ def _b64decode_text(data: str) -> str:
 
 def _find_part(part: dict, mime: str) -> str:
     """Depth-first search for the first non-attachment part of ``mime``."""
+    if part.get("mimeType") == "message/rfc822":
+        return ""  # a forwarded mail: its text is not what this sender wrote
     if (
         part.get("mimeType") == mime
         and part.get("body", {}).get("data")
@@ -453,6 +456,11 @@ def gmail_send(args):
 REPLY_METADATA_HEADERS = ["From", "To", "Reply-To", "Subject", "Message-ID", "References"]
 
 
+def _address_header(value: str) -> str:
+    # MIMEText encodes a non-ASCII header whole, address included; encode the names only.
+    return value if value.isascii() else ", ".join(formataddr(pair) for pair in getaddresses([value]))
+
+
 def _build_reply_message(original: dict, args) -> MIMEText:
     """Build an RFC 5322 reply to ``original`` (Gmail metadata response)."""
     headers = _headers_dict(original)
@@ -467,15 +475,16 @@ def _build_reply_message(original: dict, args) -> MIMEText:
         to = headers.get("to", "")
     else:
         to = headers.get("reply-to") or headers.get("from", "")
+    to = _address_header(to)
     if not to:
         print("ERROR: original message has no usable recipient (From/Reply-To/To).", file=sys.stderr)
         sys.exit(1)
 
-    message = MIMEText(args.body, "plain", "utf-8")
+    message = MIMEText(args.body)
     message["To"] = to
     message["Subject"] = subject
     if args.from_header:
-        message["From"] = args.from_header
+        message["From"] = _address_header(args.from_header)
     if headers.get("message-id"):
         message["In-Reply-To"] = headers["message-id"]
         message["References"] = " ".join(
@@ -764,9 +773,13 @@ def drive_download(args):
         "application/vnd.google-apps.drawing": ("image/png", ".png"),
     }
 
-    # Drive names are untrusted: never let them escape the working directory.
-    safe_name = Path(str(name).replace("\\", "/")).name.strip()
-    if safe_name in ("", ".", ".."):
+    # The Drive name comes from whoever owns the file: keep its last component only, so the
+    # default destination stays in the working directory.
+    safe_name = str(name).replace("\\", "/")
+    if os.name == "nt":
+        safe_name = safe_name.replace(":", "_")  # `D:x` names another drive, `a:b` a hidden stream
+    safe_name = Path(safe_name).name
+    if safe_name.strip() in ("", ".", ".."):
         safe_name = args.file_id
     out_path = Path(args.output).expanduser() if args.output else Path.cwd() / safe_name
 
@@ -787,11 +800,17 @@ def drive_download(args):
     except FileExistsError:
         print(f"ERROR: {out_path} already exists; pass --output to overwrite.", file=sys.stderr)
         sys.exit(1)
-    downloader = MediaIoBaseDownload(fh, request)
-    done = False
-    while not done:
-        _, done = downloader.next_chunk()
-    fh.close()
+    try:
+        with fh:
+            downloader = MediaIoBaseDownload(fh, request)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+    except BaseException:
+        # A partial file under the default name would make the retry refuse it.
+        if not args.output:
+            out_path.unlink(missing_ok=True)
+        raise
 
     print(json.dumps({
         "status": "downloaded",
@@ -1156,12 +1175,13 @@ def docs_append(args):
     insert_index = max(end_index - 1, 1)
 
     # insert_index sits before the body's final newline: prefix a newline so the
-    # text starts a new paragraph instead of merging into the last one.
+    # text starts a new paragraph instead of merging into the last one, unless
+    # that last paragraph is empty (only its newline).
     text = args.text.rstrip("\n")
     if not text:
         print("ERROR: --text is empty.", file=sys.stderr)
         sys.exit(1)
-    if end_index > 2:  # non-empty document
+    if content and end_index - content[-1].get("startIndex", 1) > 1:
         text = "\n" + text
     _docs_insert_text(args.doc_id, text, index=insert_index, tab_id=tab_id)
 

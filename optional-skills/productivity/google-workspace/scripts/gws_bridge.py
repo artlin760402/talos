@@ -82,20 +82,19 @@ def get_valid_token() -> str:
 
     try:
         token_data = json.loads(token_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
+        expiry = token_data.get("expiry")
+        exp_dt = datetime.fromisoformat(expiry) if expiry else None
+    except ValueError as e:  # not JSON, not UTF-8, or an unreadable expiry
         print(f"ERROR: {token_path} is corrupt ({e}). Re-run setup.py.", file=sys.stderr)
         sys.exit(1)
 
-    needs_refresh = not token_data.get("token")
-    expiry = token_data.get("expiry", "")
-    if expiry:
-        exp_dt = datetime.fromisoformat(expiry)
-        if exp_dt.tzinfo is None:  # google-auth writes naive UTC expiries
+    # No recorded expiry counts as expired, as in google-auth.
+    needs_refresh = not token_data.get("token") or exp_dt is None
+    if exp_dt is not None:
+        if exp_dt.tzinfo is None:  # no offset means UTC, as google-auth reads it
             exp_dt = exp_dt.replace(tzinfo=UTC)
         # 60 s margin so the token does not expire mid-call.
         needs_refresh = needs_refresh or datetime.now(UTC) >= exp_dt - timedelta(seconds=60)
-    else:
-        needs_refresh = True
     if needs_refresh:
         token_data = refresh_token(token_data)
 
