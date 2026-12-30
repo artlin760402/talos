@@ -215,3 +215,69 @@ def test_stripping_removes_only_generated_list_blocks_not_a_quoted_heading():
     block = f"\n\n{ARCHIVE_LIST_HEADING}\n- ~/.hermes/cache/pruned/a.txt\n- ~/.hermes/cache/pruned/b.json"
     quoted = f'## User said\n"why does {ARCHIVE_LIST_HEADING} keep growing?"\n## Recovery\nread_file the paths'
     assert strip_archive_list(quoted + block + block) == quoted
+
+
+@pytest.mark.parametrize("long_excerpt", [False, True])
+def test_budget_notices_preserve_the_original_across_the_next_window(home, monkeypatch, long_excerpt):
+    import time
+
+    from agent.conversation_loop import _maybe_inject_run_budget_wrapup
+    from agent.message_metadata import mark_unread_excerpt
+    from agent.turn_iteration_prep import _maybe_inject_iteration_budget_warning
+    from tools.results import archive_list_for_summary, archive_pruned_originals, pruned_archive_refs
+
+    folder = home / "Agent Home"
+    monkeypatch.setenv("HERMES_HOME", str(folder))
+    messages = _transcript(n=1)[:4]
+    stub = {**messages[-1], "content": "[read_file]"}
+    if long_excerpt:
+        stub["content"] += messages[-1]["content"][:2500]
+        mark_unread_excerpt(stub)
+    rows, written, _ = archive_pruned_originals(messages, [*messages[:-1], stub], "s1")
+    original, = map(Path, written)
+    assert original.read_bytes() == messages[-1]["content"].encode()
+
+    agent = SimpleNamespace(run_budget_seconds=60, _run_budget_started_at=time.time() - 55,
+                            budget_warning_ratio=0.8, iteration_budget=SimpleNamespace(used=9, max_total=10))
+    assert _maybe_inject_run_budget_wrapup(agent, rows)
+    assert _maybe_inject_iteration_budget_warning(agent, rows)
+    assert rows[-1]["content"].count("[SYSTEM NOTICE") == 2
+
+    again, _, copies, _ = _compressor()._offload_window_results(rows, 2, 4)
+    assert not copies
+    ref = f"cache/pruned/{original.name}"
+    assert pruned_archive_refs(again) == {ref}
+    # A summary can retain only the last word of the directory. The recovery list needs the full path.
+    partial = [{"role": "assistant", "content": f"Home/{ref}"}]
+    listing = archive_list_for_summary([ref], partial)
+    assert Path(listing.splitlines()[-1].removeprefix("- ")).expanduser() == original
+    assert not archive_list_for_summary([ref], [{"role": "assistant", "content": listing}])
+
+
+@pytest.mark.parametrize("read_back", [False, True], ids=["late-spill-link", "read-back"])
+def test_summary_keeps_an_unstored_preview_when_the_row_leaves_the_window(home, read_back, caplog):
+    from tools.results import maybe_persist_tool_result, write_pruned_original
+
+    msgs = _transcript(n=12)
+    preview = maybe_persist_tool_result("line\n" * 22000, "terminal", "c0", threshold=1000)
+    assistant, result = msgs[10:12]  # inside the summarized window, outside the protected head and tail
+    call = assistant["tool_calls"][0]["function"]
+    if read_back:
+        host, stub = write_pruned_original(preview, "s1", "terminal", "earlier")
+        call["arguments"] = json.dumps({"path": host})
+        result["content"] = preview
+    else:
+        call.update(name="terminal", arguments="{}")
+        result["content"] = "\u754c" * 6000 + preview  # spill link beyond the 16 KiB scan
+
+    c = _compressor()
+    with _no_pointer_summary():
+        compressed = c.compress(msgs, current_tokens=c.threshold_tokens + 1)
+    summary, = [m["content"] for m in compressed if m.get(COMPRESSED_SUMMARY_METADATA_KEY)]
+    assert all(m.get("tool_call_id") != result["tool_call_id"] for m in compressed)
+    if read_back:
+        assert stub in summary
+    else:
+        saved, = [f for f in _archived(home) if f.read_bytes() == result["content"].encode()]
+        assert f"cache/pruned/{saved.name}" in summary
+    assert "could not be archived" not in caplog.text
