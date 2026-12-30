@@ -4,8 +4,10 @@ Cluster: every consumer of ``Retry-After`` / free-text reset grammars goes throu
 so an HTTP-date header or a "resets in 2 hours 5 minutes" body yields the same wait everywhere.
 """
 
-from datetime import datetime, timedelta, timezone, UTC
+from datetime import datetime, timedelta, UTC
 from email.utils import format_datetime
+import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -72,3 +74,74 @@ class TestResetDelayOneTable:
 
         assert reset_delay_from_message("resets in the future, maybe") is None
         assert "reset_at" not in _normalize_error_context({"message": "resets in the future, maybe"})
+
+
+class TestAbsoluteTimestampParsing:
+    @pytest.mark.platforms("posix")  # time.tzset() is POSIX-only
+    def test_naive_iso_reset_at_is_utc_not_host_local(self):
+        """A timezone-less ISO reset_at from a provider must read as UTC.
+
+        datetime.timestamp() interprets a naive datetime in the host's local
+        zone, so a non-UTC host benched or released credentials off by the
+        host offset. Run under a non-UTC zone so the regression is real.
+        """
+        from agent.credential_pool_errors import _normalize_error_context
+        from agent.credential_pool_timestamps import _parse_absolute_timestamp
+
+        original_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "Asia/Shanghai"
+            time.tzset()
+            # The process zone really moved to UTC+8, so a host-local read differs.
+            assert time.timezone == -8 * 3600
+            utc_epoch = datetime(2030, 1, 1, tzinfo=UTC).timestamp()
+            assert _parse_absolute_timestamp("2030-01-01T00:00:00") == utc_epoch
+            # The offset-bearing forms were never ambiguous.
+            assert _parse_absolute_timestamp("2030-01-01T00:00:00Z") == utc_epoch
+            assert _parse_absolute_timestamp("2030-01-01T08:00:00+08:00") == utc_epoch
+            assert _normalize_error_context({"reset_at": "2030-01-01T00:00:00"})["reset_at"] == utc_epoch
+        finally:
+            if original_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = original_tz
+            time.tzset()
+
+    @pytest.mark.platforms("posix")  # time.tzset() is POSIX-only
+    def test_naive_iso_sibling_expiry_parsers_agree_on_utc(self, monkeypatch):
+        """The sibling credential-seam parsers must read a naive expiry as UTC too."""
+        from agent.credential_pool import seeding
+        import hermes_cli.auth as auth_mod
+        from hermes_cli import auth_minimax
+        from hermes_cli import nous_account
+
+        original_tz = os.environ.get("TZ")
+        try:
+            os.environ["TZ"] = "Asia/Shanghai"
+            time.tzset()
+            assert time.timezone == -8 * 3600
+            utc_epoch = datetime(2030, 1, 1, tzinfo=UTC).timestamp()
+            assert nous_account._parse_iso_timestamp("2030-01-01T00:00:00") == utc_epoch
+            assert auth_mod._parse_iso_timestamp("2030-01-01T00:00:00") == utc_epoch
+
+            # One hour past, naive: UTC says expired; a UTC+8 host-local read says fresh.
+            expired_naive = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+            expired_state = {"access_token": "token", "expires_at": expired_naive}
+            monkeypatch.setattr(auth_mod, "get_provider_auth_state", lambda provider: expired_state)
+            assert auth_minimax._minimax_token_is_fresh(expired_state) is False
+            assert auth_mod.get_minimax_oauth_auth_status()["logged_in"] is False
+
+            seeded = {}
+            future_state = {"access_token": "token", "expires_at": "2030-01-01T00:00:00"}
+            monkeypatch.setattr(auth_mod, "get_provider_auth_state", lambda provider: future_state)
+            seeding._seed_minimax_singleton(
+                SimpleNamespace(upsert=lambda source, payload: seeded.update(source=source, payload=payload))
+            )
+            assert seeded["source"] == "oauth"
+            assert seeded["payload"]["expires_at_ms"] == int(utc_epoch * 1000)
+        finally:
+            if original_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = original_tz
+            time.tzset()
