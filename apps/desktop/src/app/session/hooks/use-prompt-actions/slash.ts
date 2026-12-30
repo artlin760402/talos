@@ -3,6 +3,7 @@ import { mergeUsage, parseCommandDispatch, parseSlashCommand, randomUuid } from 
 import { type MutableRefObject, useCallback, useRef } from 'react'
 
 import { freezeCapabilityScope, profileScopeKey } from '@/api/client'
+import type { OpenNewChatTab } from '@/app/chat/new-session-drag'
 import { prepareDefaultNewSession, prepareNewSessionFor } from '@/app/session/new-session-route'
 import { invalidateContextBreakdown } from '@/app/shell/hooks/use-context-breakdown'
 import { getPendingMemoryWrites, getProfiles } from '@/hermes'
@@ -192,6 +193,7 @@ interface SlashCommandDeps {
     options?: { onProgress?: (state: string) => void; sessionId?: string }
   ) => Promise<{ ok: boolean; error?: string }>
   openMemoryGraph: () => void
+  openNewChatTab?: OpenNewChatTab
   /** Puts a saved chat in front, as picking it in the Chats window does. */
   openPickedSession: (storedSessionId: string, session?: SessionInfo) => void
   refreshSessions: () => Promise<void>
@@ -368,6 +370,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
     handleSkinCommand,
     handoffSession,
     openMemoryGraph,
+    openNewChatTab,
     openPickedSession,
     refreshSessions,
     requestGateway: ambientRequestGateway,
@@ -980,11 +983,18 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           }
           const owner = destination.owner
 
-          if (isSessionOwnerRoute(owner) || (typeof owner === 'string' && owner)) {
-            prepareNewSessionFor(
-              typeof owner === 'string' ? { profile: owner, route: null } : { profile: owner.profile, route: owner },
-              beginProfilePick()
-            )
+          const target = isSessionOwnerRoute(owner)
+            ? { profile: owner.profile, route: owner }
+            : owner ? { profile: owner, route: null } : null
+
+          // The draft below lives in the first tab: typed in another tab or split, it would
+          // replace a chat the command was not typed in (#163276).
+          if (sessionHint && sessionHint !== activeSessionIdRef.current && openNewChatTab?.({ ...target, title: arg })) {
+            return
+          }
+
+          if (target) {
+            prepareNewSessionFor(target, beginProfilePick())
           } else {
             prepareDefaultNewSession()
           }
@@ -1976,6 +1986,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
       handleSkinCommand,
       handoffSession,
       openMemoryGraph,
+      openNewChatTab,
       openPickedSession,
       refreshSessions,
       ambientRequestGateway,
