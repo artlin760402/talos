@@ -6,6 +6,7 @@ import {
   type ReactNode,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState
 } from 'react'
@@ -17,6 +18,7 @@ import { Button } from '@/components/ui/button'
 import { CardStack, type CardStackAction } from '@/components/ui/card-stack'
 import { Codicon } from '@/components/ui/codicon'
 import { CopyButton } from '@/components/ui/copy-button'
+import { $openSheets } from '@/components/ui/open-sheets'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { AlertCircle, AlertTriangle, CheckCircle2, type IconComponent, Info } from '@/lib/icons'
@@ -83,7 +85,66 @@ function partitionNotifications(notifications: AppNotification[]) {
   return { bottomRightStack, defaultStack }
 }
 
+const OPEN_DIALOG = '[data-slot="dialog-content"][data-state="open"]'
+const OPEN_MODAL = `${OPEN_DIALOG}, [data-slot="sheet-content"][data-state="open"]`
+
+/** The newest open sheet, unless a dialog is open over it. */
+function useNoticeSheet() {
+  const sheet = useStore($openSheets).at(-1) ?? null
+  const [covered, setCovered] = useState(false)
+
+  useLayoutEffect(() => {
+    if (!sheet) {
+      return
+    }
+
+    const check = () =>
+      setCovered(
+        [...document.querySelectorAll(OPEN_DIALOG)].some(
+          dialog => sheet.compareDocumentPosition(dialog) & Node.DOCUMENT_POSITION_FOLLOWING
+        )
+      )
+
+    // Dialogs are portalled to <body>.
+    const observer = new MutationObserver(check)
+    observer.observe(document.body, { childList: true })
+    check()
+
+    return () => observer.disconnect()
+  }, [sheet])
+
+  return covered ? null : sheet
+}
+
+/** What the notices render into. It moves between <body> and the open sheet, so they never remount. */
+function useNoticeHost(sheet: HTMLElement | null) {
+  const [host] = useState(() => {
+    const node = document.createElement('div')
+    node.style.display = 'contents'
+    // A modal hides everything outside it from assistive technology, except live regions.
+    node.setAttribute('aria-live', 'off')
+    // A dialog takes a press outside it as a request to close. One on a notice is not. Inside a sheet it
+    // is no outside press, and the sheet has to see it.
+    node.addEventListener('pointerdown', event => {
+      if (!node.closest(OPEN_MODAL) && document.querySelector(OPEN_MODAL)) {
+        event.stopPropagation()
+      }
+    })
+
+    return node
+  })
+
+  useLayoutEffect(() => {
+    ;(sheet ?? document.body).append(host)
+  }, [host, sheet])
+  useLayoutEffect(() => () => host.remove(), [host])
+
+  return host
+}
+
 export function NotificationStack() {
+  const sheet = useNoticeSheet()
+  const host = useNoticeHost(sheet)
   const notifications = useStore($notifications)
   const { bottomRightStack, defaultStack } = partitionNotifications(notifications)
   const { t } = useI18n()
@@ -118,9 +179,9 @@ export function NotificationStack() {
   }, [notifications])
 
   // The redesign has one place for every kind (portal-shell.css): the stage's end corner, clear of
-  // page headers and resting above a docked composer.
-  if (redesign) {
-    return <BottomRightStack anchored copy={copy} notifications={notifications} />
+  // page headers and resting above a docked composer. An open sheet has one place in either shell.
+  if (redesign || sheet) {
+    return <BottomRightStack anchored copy={copy} host={host} notifications={notifications} />
   }
 
   return (
@@ -128,15 +189,16 @@ export function NotificationStack() {
       <TopCenterStack
         copy={copy}
         expanded={expanded}
+        host={host}
         notifications={defaultStack}
         onToggleExpanded={() => setExpanded(v => !v)}
       />
-      <BottomRightStack copy={copy} notifications={bottomRightStack} />
+      <BottomRightStack copy={copy} host={host} notifications={bottomRightStack} />
     </>
   )
 }
 
-// Portaled to <body> on the over-modal rung so a toast clears an open dialog —
+// Rendered into <body> on the over-modal rung so a toast clears an open dialog —
 // see the top-center variant below for why.
 const REGION_BASE = 'pointer-events-none fixed z-(--z-over-modal) flex gap-2'
 
@@ -148,11 +210,13 @@ const REGION_BASE = 'pointer-events-none fixed z-(--z-over-modal) flex gap-2'
 function TopCenterStack({
   copy,
   expanded,
+  host,
   notifications,
   onToggleExpanded
 }: {
   copy: ReturnType<typeof useI18n>['t']['notifications']
   expanded: boolean
+  host: HTMLElement
   notifications: AppNotification[]
   onToggleExpanded: () => void
 }) {
@@ -192,7 +256,7 @@ function TopCenterStack({
         </div>
       )}
     </div>,
-    document.body
+    host
   )
 }
 
@@ -200,11 +264,13 @@ function TopCenterStack({
 function BottomRightStack({
   anchored = false,
   copy,
+  host,
   notifications
 }: {
   /** Placed by the redesign's stylesheet (`hermes-toast-region`) instead of the corner utilities. */
   anchored?: boolean
   copy: ReturnType<typeof useI18n>['t']['notifications']
+  host: HTMLElement
   notifications: AppNotification[]
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -246,7 +312,7 @@ function BottomRightStack({
       )}
       <NotificationDeck expanded={expanded} notifications={notifications} />
     </div>,
-    document.body
+    host
   )
 }
 

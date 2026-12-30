@@ -7,6 +7,7 @@ import * as React from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
 import { DialogPortalContainerContext } from '@/components/ui/dialog-portal-context'
+import { useOpenSheet } from '@/components/ui/open-sheets'
 import {
   canAnimateSheet,
   type CloseIconElements,
@@ -360,6 +361,7 @@ function RightSheetContent({
   const [contentNode, setContentNode] = React.useState<HTMLDivElement | null>(null)
   const { exiting, motionContext, overlayRef, present } = useRightSheetMotion(open, contentNode, onExitComplete)
   const attachRef = useComposedContentRef(ref, setContentNode)
+  useOpenSheet(open, contentNode)
 
   if (!present) {
     return null
