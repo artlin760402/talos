@@ -457,6 +457,8 @@ export interface PetHatchResult {
 export interface PetSpritePayload {
   slug?: string | null
   displayName?: string | null
+  renderer?: 'sprite' | 'vrm' | null
+  modelRevision?: string | null
   mime?: string | null
   spritesheetBase64?: string | null
   spritesheetRevision?: string | null
@@ -3128,6 +3130,8 @@ export interface PetInfoResult {
   enabled: boolean
   slug?: string | null
   displayName?: string | null
+  renderer?: 'sprite' | 'vrm' | null
+  modelRevision?: string | null
   mime?: string | null
   spritesheetBase64?: string | null
   spritesheetRevision?: string | null
@@ -3147,7 +3151,14 @@ export interface PetInfoMetaResult {
   slug?: string | null
   displayName?: string | null
   scale?: number | null
+  renderer?: 'sprite' | 'vrm' | null
   spritesheetRevision?: string | null
+  modelRevision?: string | null
+}
+export interface PetModelResult {
+  modelBase64: string
+  modelRevision: string
+  mime: 'model/gltf-binary'
 }
 /** ``graphics`` opts into the kitty payload when the TTY speaks it; ``cols`` overrides the width. */
 export interface PetCellsParams {
@@ -3181,6 +3192,7 @@ export interface PetGalleryResult {
   enabled: boolean
   active?: string
   pets?: PetGalleryEntry[]
+  catalogComplete?: boolean
 }
 export interface PetGalleryEntry {
   slug: string
@@ -3189,6 +3201,17 @@ export interface PetGalleryEntry {
   spritesheetUrl?: string
   curated?: boolean | null
   generated?: boolean
+  imported?: boolean
+}
+export interface PetImportParams {
+  profile?: string | null
+  filename: string
+  dataBase64: string
+}
+export interface PetImportResult {
+  ok: boolean
+  slug: string
+  displayName: string
 }
 export interface PetSlugParams {
   profile?: string | null
@@ -7269,7 +7292,9 @@ export interface PetChangedPayload {
   slug?: string | null
   displayName?: string | null
   scale?: number | null
+  renderer?: 'sprite' | 'vrm' | null
   spritesheetRevision?: string | null
+  modelRevision?: string | null
   [key: string]: unknown
 }
 /** ``methods_session`` pet.generate: token-only init frame, then one per draft. */
@@ -7596,7 +7621,7 @@ export interface RpcMethods {
   'pet.disable': { params: ProfileParams; result: OkResult }
   /** Export an installed pet as a re-importable .zip. */
   'pet.export': { params: PetSlugParams; result: PetExportResult }
-  /** Petdex gallery + local install state (installed-only offline); localOnly skips the remote manifest. */
+  /** Petdex gallery + local install state; catalogComplete is false offline or when localOnly skips the manifest. */
   'pet.gallery': { params: PetGalleryParams; result: PetGalleryResult }
   /** Candidate base looks for a new pet (draft step); drafts also stream via pet.generate.progress. */
   'pet.generate': { params: PetGenerateParams; result: PetGenerateResult }
@@ -7604,10 +7629,14 @@ export interface RpcMethods {
   'pet.generate.status': { params: ProfileParams; result: PetGenerateStatusResult }
   /** Turn a base draft into a full spritesheet pet; progress streams via pet.hatch.progress. */
   'pet.hatch': { params: PetHatchParams; result: PetHatchResult }
+  /** Import and select a user-supplied VRM or WebP pet in the selected profile. */
+  'pet.import': { params: PetImportParams; result: PetImportResult }
   /** Active pet for sprite renderers: spritesheet (base64) + frame geometry + state-row taxonomy. */
   'pet.info': { params: PetInfoParams; result: PetInfoResult }
   /** Cheap active-pet metadata used to avoid full payload refreshes. */
   'pet.info.meta': { params: ProfileParams; result: PetInfoMetaResult }
+  /** Active VRM pet model bytes, fetched only when its model revision changes. */
+  'pet.model': { params: ProfileParams; result: PetModelResult }
   /** Uninstall a pet (delete its directory); if it was active, turn the display off. */
   'pet.remove': { params: PetSlugParams; result: PetSlugResult }
   /** Rename a pet's display name + realign its slug/dir; follows the active slug in config. */
@@ -8024,8 +8053,10 @@ export const RPC_METHODS = [
   'pet.generate',
   'pet.generate.status',
   'pet.hatch',
+  'pet.import',
   'pet.info',
   'pet.info.meta',
+  'pet.model',
   'pet.remove',
   'pet.rename',
   'pet.scale',
