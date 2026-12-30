@@ -3021,6 +3021,8 @@ export const frOverrides = {
     searchPlaceholder: 'Rechercher des sessions, vues et actions',
     goTo: 'Aller à',
     goToSession: 'Aller à la session',
+    unsentDrafts: 'Brouillons non envoyés',
+    unsentDraftsPlaceholder: 'Rechercher dans les brouillons non envoyés…',
     branches: 'Branches',
     projects: 'Projets',
     openFolder: 'Ouvrir un dossier en tant que projet…',
@@ -4156,7 +4158,8 @@ export const frOverrides = {
       ageNow: 'maintenant',
       ageDay: 'j',
       ageHour: 'h',
-      ageMin: 'm'
+      ageMin: 'm',
+      draft: 'Brouillon'
     },
     dateDivider: {
       today: "Aujourd'hui",

@@ -409,7 +409,8 @@ export const arChrome = {
       ageNow: 'الآن',
       ageDay: 'يوم',
       ageHour: 'ساعة',
-      ageMin: 'دقيقة'
+      ageMin: 'دقيقة',
+      draft: 'مسودة'
     }
   },
   shell: {
