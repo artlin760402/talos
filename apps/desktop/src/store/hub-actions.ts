@@ -156,7 +156,14 @@ async function runHubAction(
         )
       }
 
-      throw new Error(detail || `Action exited with code ${exitCode}`)
+      // Path refusals follow scan provenance. Show the actual refusal, not the scanner's rule list.
+      const prefix = 'Installation blocked: '
+      const refusal = lines
+        .findLast(line => line.startsWith(prefix))
+        ?.slice(prefix.length)
+        .trim()
+
+      throw new Error(refusal || detail || `Action exited with code ${exitCode}`)
     }
   } catch (err) {
     // A profile switch points the next poll at the new backend, which 404s the
