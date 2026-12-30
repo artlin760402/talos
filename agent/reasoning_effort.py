@@ -52,6 +52,9 @@ DAYBREAK_MODEL_IDS: frozenset[str] = frozenset(
 #: xAI Responses — Grok 4.6+ accepts xhigh; older Grok tops out at high.
 XAI_GROK46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 XAI_LEGACY_EFFORTS: tuple[str, ...] = ("low", "medium", "high")
+#: Grok 4.7: the 4.6 ladder, but only a chosen effort is sent. Unset keeps xAI's default
+#: (``high``) instead of the transport's ``medium``, and a rejected level is retried without the field (#121796).
+_GROK_CHOSEN_EFFORT_RE = re.compile(r"grok-4\.7(?:-|$)")
 
 #: Actual Computer relays (SGLang/vLLM).
 ACTUAL_RELAY_EFFORTS: tuple[str, ...] = ("none", "low", "medium", "high", "max")
@@ -210,6 +213,13 @@ def codex_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
         if "gpt-5.6" in bare or bare.startswith(GPT6_TIER_PREFIXES) or bare in DAYBREAK_MODEL_IDS
         else CODEX_LEGACY_EFFORTS
     )
+
+
+def is_grok_chosen_effort_model(model: Optional[str]) -> bool:
+    """A Grok 4.7 id (``vendor/`` stripped) that takes a chosen effort on :data:`XAI_GROK46_EFFORTS`.
+    Kept apart from ``is_grok_46_family``, which also gates Priority Processing."""
+    name = (model or "").strip().lower().replace("_", "-").rsplit("/", 1)[-1]
+    return _GROK_CHOSEN_EFFORT_RE.match(name) is not None
 
 
 def kimi_supported_efforts(model: Optional[str]) -> tuple[str, ...]:
