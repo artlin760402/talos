@@ -79,6 +79,8 @@ _STDERR_END_WAIT_S = 2.0
 # persistent GLOBALS namespace, build the payload. `__name__` is `__main__` as on the per-call path.
 RUNNER_CELL_SOURCE = '''\
 import linecache
+from subprocess import CompletedProcess
+from weakref import WeakValueDictionary
 
 GLOBALS = {"__name__": "__main__", "__builtins__": __builtins__}
 # Only terminal-initiated cwd changes override Python's own os.chdir between cells.
@@ -192,6 +194,24 @@ def _starting_directory():
         return ""
 
 
+def _completed_processes():
+    # Aliases of one result count only once. Never serialize argv, stdout or stderr here.
+    return {id(p): p for p in tuple(GLOBALS.values()) if type(p) is CompletedProcess}
+
+
+def _nonzero_exits(previous):
+    codes = []
+    for identity, process in _completed_processes().items():
+        if identity in previous:
+            continue
+        code = getattr(process, "returncode", None)
+        if type(code) is int and code and -(2**31) <= code < 2**32:
+            codes.append(code)
+            if len(codes) == 5:
+                break
+    return codes
+
+
 def run_cell(request, execution_count):
     """Exec one cell; returns (response payload, FULL stdout text)."""
     global _LAST_TERMINAL_CWD
@@ -200,6 +220,9 @@ def run_cell(request, execution_count):
     # An imported module keeps the code it was loaded with: name the ones edited on disk since
     # the last cell, so a fix that "still fails" is not mistaken for a wrong fix.
     stale_modules = _scan_edited_modules(True)
+    # Exclude results from older cells without pinning their captured output when a
+    # name is rebound. A deleted result's id can be reused by the next subprocess.
+    previous = WeakValueDictionary(_completed_processes())
     started_in = ""
     # A per-cell name registered in linecache lets inspect.getsource() and tracebacks read a
     # cell's code back in later cells; one shared "<cell>" name had no source to show.
@@ -226,7 +249,7 @@ def run_cell(request, execution_count):
     if stderr_clipped:
         stderr_text += "\\n\\n... [OUTPUT TRUNCATED - %d chars of stderr omitted] ...\\n" % (len(err.getvalue()) - _CAPTURE_LIMIT)
     return {
-        "stale_modules": stale_modules,
+        "stale_modules": stale_modules, "subprocess_nonzero_exits": _nonzero_exits(previous),
         "id": request.get("id", ""), "status": status,
         "stdout": stdout_text, "stderr": stderr_text,
         "stdout_clipped": stdout_clipped, "stderr_clipped": stderr_clipped,
@@ -1025,6 +1048,17 @@ def _await_cell(kernel: SessionKernel, timeout: int, is_interrupted) -> tuple[st
         return "success", payload
 
 
+def record_subprocess_exits(kernel_info: dict[str, Any], payload: dict[str, Any]) -> None:
+    """A successful cell may have ignored a failed child, or expected a nonzero exit.
+    Report the evidence separately. Never forward argv or child output from the runner."""
+    exits = payload.get("subprocess_nonzero_exits")
+    if isinstance(exits, list):
+        # The local or remote cell controls the payload, including its types and size.
+        codes = [n for n in exits[:5] if type(n) is int and n and -(2**31) <= n < 2**32]
+        if codes:
+            kernel_info["subprocess_nonzero_exits"] = codes
+
+
 def stale_modules_warning(payload: dict[str, Any]) -> str:
     """Tell the model which modules this kernel imported before they were edited on disk."""
     reported = payload.get("stale_modules")
@@ -1173,6 +1207,7 @@ def _cell_result(kernel: SessionKernel, key: tuple, status: str, payload: dict[s
                 "Cell stdout exceeded the inline cap; head shown. "
                 "Re-run with a narrower output slice for the omitted middle."
             )
+    record_subprocess_exits(result["kernel"], payload)
     stale_warning = stale_modules_warning(payload)
     if stale_warning:
         result["warning"] = " ".join(filter(None, [result.get("warning"), stale_warning]))
