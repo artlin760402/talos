@@ -5518,6 +5518,7 @@ export interface CanonicalSessionInfo {
   api_mode?: string | null
   tool_count?: number | null
   credential_hint?: string | null
+  credential?: CanonicalCredentialRef | null
   config_warning?: string | null
   [key: string]: unknown
 }
@@ -5526,6 +5527,12 @@ export interface CanonicalClientLabel {
   name: string
   version?: string | null
   kind?: string | null
+}
+/** The credential-pool entry the session's agent is bound to: the fields ``hermes auth list`` prints, never key material. A seeded row's ``id`` can change between loads: match it by ``source``. */
+export interface CanonicalCredentialRef {
+  id: string
+  label: string
+  source: string
 }
 export interface SessionStatsParams {
   session_id: string
@@ -6037,6 +6044,7 @@ export interface CanonicalSnapshotInfo {
   api_mode?: string | null
   tool_count?: number | null
   credential_hint?: string | null
+  credential?: CanonicalCredentialRef | null
   config_warning?: string | null
 }
 export interface CanonicalResumeParams {
