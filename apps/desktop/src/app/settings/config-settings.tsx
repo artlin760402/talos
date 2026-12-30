@@ -62,11 +62,12 @@ import {
   clearsEnabledToolsets,
   configFieldValue,
   enumOptionsFor,
+  filterVoiceFields,
   getNested,
   isExternalMemoryProvider,
   sectionFieldEntries,
   setConfigField,
-  voiceFieldVisible
+  type VoiceFieldOptions
 } from './helpers'
 import { HostGatedConfigField } from './host-gated-config-field'
 import { LiveVoiceAccess } from './live-voice-access'
@@ -98,6 +99,7 @@ import type { SettingsSearchEntry } from './settings-search'
 import { SettingsSubviewTabs } from './settings-subview-tabs'
 import { SharedMetricsSettings } from './shared-metrics-settings'
 import { SttProviderField } from './stt-provider-field'
+import { useSttToolset } from './stt-toolset'
 import { settingsSubpages } from './subpages'
 import { useDeepLinkHighlight } from './use-deep-link-highlight'
 import { useSettingDeepLink } from './use-setting-deep-link'
@@ -350,9 +352,10 @@ function filterConfigVisibleFields(
   fields: [string, ConfigFieldSchema][],
   config: HermesConfigRecord,
   agentModel: boolean | undefined,
-  unifiedGlobalModel: boolean
+  unifiedGlobalModel: boolean,
+  voice: VoiceFieldOptions
 ): [string, ConfigFieldSchema][] {
-  const voiceFiltered = activeSectionId === 'voice' ? fields.filter(([key]) => voiceFieldVisible(key, config)) : fields
+  const voiceFiltered = activeSectionId === 'voice' ? filterVoiceFields(fields, config, voice) : fields
 
   return voiceFiltered.filter(
     ([key]) =>
@@ -841,6 +844,13 @@ function ConfigSettingsInner({
   })
 
   const fields = rare.visible
+  // Read the same owner's provider status for both the picker and Advanced.
+  const hostScope = () => writeScope ?? requestScope
+  const [autoLive, setAutoLive] = useState<VoiceFieldOptions['live']>()
+  const stt = useSttToolset(
+    hostScope(),
+    fields.some(([key]) => key === 'stt.provider')
+  )
 
   // Deep-link target from the command palette (?field=<key>): the row can be
   // inside a folded disclosure, on another sub-page the route is switching to,
@@ -965,7 +975,11 @@ function ConfigSettingsInner({
     )
   }
 
-  const visibleFields = filterConfigVisibleFields(activeSectionId, fields, config, agentModel, unifiedGlobalModel)
+  const visibleFields = filterConfigVisibleFields(activeSectionId, fields, config, agentModel, unifiedGlobalModel, {
+    live: autoLive,
+    portal: redesign,
+    stt: stt.autoProvider
+  })
   if (portalSafety) {
     return renderPage(
       <PortalSafetySettings
@@ -982,9 +996,6 @@ function ConfigSettingsInner({
     (subpage === undefined
       ? activeSectionId !== 'chat'
       : !showModelSettings && !showDesktopSettings && !showAttachments && !showSharedMetrics)
-
-  // The agent whose backend answers what a row can do (host probes, removals).
-  const hostScope = () => writeScope ?? requestScope
 
   // An agent page names its primary rows the way its design draws them.
   const agentRowCopy = (key: string) =>
@@ -1009,6 +1020,7 @@ function ConfigSettingsInner({
           onSelect={(value, write) => runBackendWrite(write, { [key]: value })}
           profile={hostScope()}
           schema={field}
+          toolset={stt.toolset}
         />
       ) : key === 'display.personality' ? (
         <PersonalityField
@@ -1073,7 +1085,12 @@ function ConfigSettingsInner({
     <div className="scroll-mt-6 rounded-lg" id={`setting-field-${entry[0]}`} key={entry[0]}>
       {renderControl(entry)}
       {entry[0] === 'voice.voice_chat_mode' && (
-        <LiveVoiceAccess authFor={authFor} onAuthChange={onAuthChange} profile={scopeProfile} />
+        <LiveVoiceAccess
+          authFor={authFor}
+          onAuthChange={onAuthChange}
+          onAutoModeChange={setAutoLive}
+          profile={scopeProfile}
+        />
       )}
     </div>
   )
