@@ -50792,6 +50792,11 @@
             ],
             "default": null,
             "title": "Profile"
+          },
+          "prompt_override": {
+            "default": false,
+            "title": "Prompt Override",
+            "type": "boolean"
           }
         },
         "title": "SkinPayload",
