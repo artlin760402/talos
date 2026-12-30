@@ -341,9 +341,12 @@ _FINISH_REASON_ALIASES = {
 }
 
 
-# Reasons that say the reply FAILED (a provider error mid-generation, Z.AI's ``network_error``):
-# retried like a transport error, never kept as the answer.
-PROVIDER_ERROR_FINISH_REASONS = frozenset({"error", "error_finish", "network_error"})
+# Reasons that say the reply FAILED (a provider error mid-generation, Z.AI's ``network_error``, DeepSeek's
+# ``insufficient_system_resource`` / ``aborted``, OpenCode Zen's ``network-error``): retried like a transport
+# error, never kept as the answer, and no tool call from it runs even when its arguments are whole.
+PROVIDER_ERROR_FINISH_REASONS = frozenset({
+    "error", "error_finish", "network_error", "network-error", "insufficient_system_resource", "aborted",
+})
 
 
 def normalize_finish_reason(raw: Any) -> Any:
@@ -651,7 +654,8 @@ def uniquify_tool_call_ids(tool_calls: list, taken: Iterable[str] = ()) -> list:
     the incoming call is renamed instead. Collisions get a deterministic ``<id>_d<n>`` suffix
     (never uuid4 — cache-prefix stability). Mutates entries (SDK models / SimpleNamespace /
     dicts) in place. Turn intake fills blank ids in ``repair_turn_tool_ids`` before calling
-    here; ``build_assistant_message`` remains the fallback for non-turn callers.
+    here; any remaining blank id is filled by the same owner,
+    ``turn_tool_validation.fallback_call_id``.
     """
     seen: set = set(taken)
     for tc in tool_calls or []:
@@ -749,6 +753,10 @@ _REASONING_ECHO_RULES: tuple = (
     ("mimo", frozenset(), frozenset({"xiaomi"}), ("mimo",), ("api.xiaomimimo.com", "xiaomimimo.com")),
     # Portal stealth model that 400s on a tool-call turn without reasoning_content (f86276d2ebc).
     ("missingno", frozenset(), frozenset(), ("stealth/missingno",), ()),
+    # Reflection Beam 400s on ANY assistant turn without reasoning_content ("" too), on every host
+    # serving it; history loses reasoning on a /model switch or compaction (cline/cline#15530).
+    ("beam", frozenset(), frozenset({"reflection"}),
+     ("reflection/beam", "reflection-ai/beam", "reflection-beam", "beam-1.0", "beam-free"), ("api.reflection.ai",)),
 )
 _REASONING_ECHO_RULE_BY_FAMILY = {rule[0]: rule for rule in _REASONING_ECHO_RULES}
 
@@ -760,8 +768,12 @@ _LOCAL_CARRIERS = frozenset({RC, R})  # llama.cpp/SGLang read reasoning_content,
 
 _REASONING_CARRIER_ROUTES: tuple = (
     # (carriers, providers (lowered), hosts) — evidence per row in the PR body / FINDINGS.
-    (frozenset(), frozenset({"mistral", "groq", "cerebras", "sambanova"}),
-     ("mistral.ai", "groq.com", "cerebras.ai", "sambanova.ai", "hunyuan.cloud.tencent.com")),
+    (frozenset(), frozenset({"groq", "cerebras", "sambanova"}),
+     ("groq.com", "cerebras.ai", "sambanova.ai", "hunyuan.cloud.tencent.com")),
+    # Mistral's /openai/v1 route reads reasoning_content. Its native /v1 schema rejects the key
+    # (422) and takes the same text as a leading ThinkChunk, which the chat-completions
+    # transport writes on the wire copy (``_mistral_native_think_chunk``).
+    (frozenset({RC}), frozenset({"mistral"}), ("mistral.ai",)),
     # Fireworks' ChatMessage schema is additionalProperties:false with reasoning_content only.
     (frozenset({RC}), frozenset({"fireworks"}), ("fireworks.ai",)),
     # OpenRouter-format gateways read the unified array, the string and the alias.
