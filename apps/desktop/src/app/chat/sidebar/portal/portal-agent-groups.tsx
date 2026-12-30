@@ -31,6 +31,7 @@ import { isBotPinned } from '@/plugins/hermes-bots/hidden-bots'
 import { useBots } from '@/plugins/hermes-bots/i18n'
 import { screenBotOwnFirst } from '@/plugins/hermes-bots/screen-portal'
 import type { RosterRow } from '@/plugins/hermes-bots/types'
+import { $botSections } from '@/plugins/hermes-bots/user-sections'
 import { $hiddenSidebarAgents, agentSidebarKey } from '@/store/agent-sidebar-preferences'
 import { $activeConnectionId } from '@/store/connections'
 import { recordAction } from '@/store/desktop-metrics'
@@ -45,6 +46,7 @@ import {
   persistAgentOrder,
   persistMachineOrder,
   reorderAgentList,
+  reorderDropEdge,
   reorderMachineList
 } from '@/store/portal-agent-order'
 import {
@@ -86,13 +88,13 @@ import type { NewAgentOffer } from './new-agent-offers'
 import { SearchHeldTip } from './portal-agent-collapse-tip'
 import { PortalAgentContextMenu, PortalAgentMenu } from './portal-agent-menu'
 import { AgentScreenRow } from './portal-agent-screen'
+import { PortalAgentSection, type SectionDragState } from './portal-agent-section'
 import { formatCollapsedRollupSpoken, PortalCollapsedRollup } from './portal-collapsed-rollup'
 import { PortalDisclosure } from './portal-disclosure'
 import { resetPortalSidebarFilters } from './portal-filter-menu'
 import { PortalHiddenAgents } from './portal-hidden-agents'
 import { useCollapsedLiveSummary } from './portal-live-mark'
 import { useRevealWhenSelected } from './portal-reveal'
-import { PortalSectionHeader } from './portal-section-header'
 import { useAgentOutline, useCaretFlip } from './portal-sidebar-motion'
 
 interface PortalAgentGroupsProps {
@@ -181,6 +183,8 @@ interface AgentCardProps {
   /** Reorder state for this card within its run (HADESK-226). */
   dragging: boolean
   dragOver: boolean
+  /** The card's edge the dragged card would land on, while one hovers it (the insertion line). */
+  dropEdge?: 'after' | 'before'
   run: AgentRun
   /** An agent is opening: every card's Open waits. */
   pending: boolean
@@ -214,13 +218,6 @@ interface MachineDragOrigin {
   x: number
   y: number
 }
-
-/** The drop affordance, painted with the sidebar's own focus ring token. */
-const DROP_TARGET = [
-  'data-[drop-hover=true]:outline-2',
-  'data-[drop-hover=true]:-outline-offset-2',
-  'data-[drop-hover=true]:outline-sidebar-ring'
-].join(' ')
 
 /** The dragged element's dimmed state, so the source card/group reads as lifted. */
 const DRAGGING = 'opacity-60'
@@ -336,7 +333,7 @@ const AgentCardHeading = memo(function AgentCardHeading({
       pending={pending}
     >
       <div
-        className={cn('portal-agent-heading', DROP_TARGET, dragging && DRAGGING)}
+        className={cn('portal-agent-heading', dragging && DRAGGING)}
         data-active-agent={selected ? '' : undefined}
         data-drop-hover={dragOver ? 'true' : undefined}
         data-slot="agent-heading"
@@ -423,6 +420,7 @@ const AgentCard = memo(function AgentCard({
   collapsedSessions,
   dragging,
   dragOver,
+  dropEdge,
   run,
   pending,
   selected,
@@ -496,6 +494,7 @@ const AgentCard = memo(function AgentCard({
     <div
       aria-current={selected ? 'true' : undefined}
       aria-label={qualifiedAgentLabel(agent.label, agent.gateway)}
+      data-drop-edge={dropEdge}
       data-slot="agent-group"
       role="group"
     >
@@ -699,6 +698,11 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
   const [dragOverMachine, setDragOverMachine] = useState<null | string>(null)
   const [dragAgent, setDragAgent] = useState<null | { key: string; machineKey: string }>(null)
   const [dragOverAgent, setDragOverAgent] = useState<null | string>(null)
+  // Bot Mode section reorder: the section ids in their one stored order (shared by every machine
+  // and by the classic Bots pane), the heading in flight, and the section it would land on.
+  const sectionOrder = useStore($botSections).map(section => section.id)
+  const [dragSection, setDragSection] = useState<null | string>(null)
+  const [dragOverSection, setDragOverSection] = useState<null | string>(null)
 
   // A release or cancel outside the row must still disarm it, or the next press would start a drag.
   useEffect(() => {
@@ -807,6 +811,13 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
     }
   }
 
+  const sectionDragState: SectionDragState = {
+    dragging: dragSection,
+    dropTarget: dragOverSection,
+    setDragging: setDragSection,
+    setDropTarget: setDragOverSection
+  }
+
   const verbs = useRowHandlers<AgentListVerbs>({
     onDragEnd: () => {
       setDragAgent(null)
@@ -878,6 +889,7 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
       ? 0
       : activePortalProjects(agentPortalProjectsFor(allProjects, agentOwner(agent)).projects).length
     const dragging = dragAgent?.key === key
+    const dragOver = dragAgent?.machineKey === run.scope && dragOverAgent === key && !dragging
 
     return (
       <AgentCard
@@ -886,7 +898,8 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
         collapsedSessions={collapsedSessions}
         deviceOpen={deviceOpen}
         dragging={dragging}
-        dragOver={dragAgent?.machineKey === run.scope && dragOverAgent === key && !dragging}
+        dragOver={dragOver}
+        dropEdge={dragOver && dragAgent ? reorderDropEdge(run.keys, dragAgent.key, key) : undefined}
         forcedOpen={Boolean(query)}
         hidden={isHidden(agent)}
         key={agentRowKey(agent)}
@@ -928,22 +941,21 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
       const runOf = agentRuns(machineKey, block.rows, `${machineKey}:${block.key}`, pinnedAgents)
 
       return (
-        <div
-          aria-label={block.name || b.sections.unassigned}
-          className="portal-agent-section"
-          data-open={open}
+        <PortalAgentSection
+          count={block.rows.length}
+          draggingClassName={DRAGGING}
           key={block.key}
-          role="group"
+          label={block.name || b.sections.unassigned}
+          onToggle={query ? undefined : () => props.onToggle(id, open)}
+          open={open}
+          order={sectionOrder}
+          reorderable={!query}
+          sectionId={block.id}
+          state={sectionDragState}
         >
-          <PortalSectionHeader
-            count={block.rows.length}
-            label={block.name || b.sections.unassigned}
-            onToggle={query ? undefined : () => props.onToggle(id, open)}
-            open={open}
-          />
           {open &&
             block.rows.map(agent => renderCard(agent, runOf(agent), deviceOpen))}
-        </div>
+        </PortalAgentSection>
       )
     })
   }
@@ -969,7 +981,10 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
 
           return (
             <div
-              className={cn(DROP_TARGET, machineDragging && DRAGGING)}
+              className={cn(machineDragging && DRAGGING)}
+              data-drop-edge={
+                machineDropHover && dragMachine ? reorderDropEdge(machineKeys, dragMachine, machineKey) : undefined
+              }
               data-drop-hover={machineDropHover ? 'true' : undefined}
               data-open={open}
               data-slot="gateway-group"
