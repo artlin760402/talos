@@ -5,6 +5,17 @@ import copy
 import pytest
 
 from hermes_cli import model_switch_providers as picker
+from tests.waiting import wait_until
+
+
+@pytest.fixture(autouse=True)
+def _background_refresh_ends_with_its_test(monkeypatch):
+    """A row whose key command fails loads its list again off-thread. Left running, that load calls the
+    NEXT test's stubs. ``monkeypatch`` is requested so this waits before the stubs are taken away."""
+    from hermes_cli import models
+
+    yield
+    wait_until(lambda: not models._swr_refresh_inflight, what="the background model list load to end")
 
 
 @pytest.mark.parametrize("route", ["providers", "custom_providers"])

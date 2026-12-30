@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, urlsplit
 
@@ -86,7 +87,18 @@ def test_write_that_runs_after_approval_is_not_reported_as_never_run(hermes_home
     def browser(url: str) -> bool:
         def approve() -> None:
             approved.wait(30.0)
-            urllib.request.urlopen(url, timeout=10).close()
+            # Hermes opens the browser first and listens for the redirect a moment later.
+            wait_until(answered, what="the sign-in callback answered")
+
+        def answered() -> bool:
+            try:
+                urllib.request.urlopen(url, timeout=10).close()
+            except urllib.error.URLError as exc:
+                if not isinstance(exc.reason, ConnectionRefusedError):
+                    raise
+                return False
+            return True
+
         threading.Thread(target=approve, daemon=True).start()
         return True
 
