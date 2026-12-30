@@ -307,7 +307,8 @@ async def test_a_multiplexed_profile_keeps_the_multiplexers_socket(tmp_path, mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('reason, status', [('storage_unavailable', 503), ('runtime_draining', 503),
-                                            ('not_found', 404), ('stale_revision', 409)])
+                                            ('not_found', 404), ('stale_revision', 409),
+                                            ('invalid_title', 400)])
 async def test_a_forwarded_refusal_keeps_the_direct_paths_status(tmp_path, monkeypatch, reason, status):
     """The owner sends ``storage_unavailable`` for a sqlite failure; forwarded, it must stay the
     503 the direct path answers, not read as a 409 session conflict."""
@@ -431,3 +432,67 @@ async def test_a_signed_in_owner_forwards_through_the_real_ticket_verifier(tmp_p
             request, None, 'session-8', request_id='req-8', expected_revision=0,
             operation='archive', payload={})
     assert [grant['subject'] for grant in grants] == [host_owner_subject()]
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_title_refusal_keeps_the_owners_sentence(tmp_path, monkeypatch):
+    """#160463 review: the owner refuses a held title as ``invalid_title`` with the store's sentence in
+    ``error.data.detail``; forwarded, the dashboard gets that sentence, as the direct path's 400 does."""
+    from hermes_cli.gateway_client import GatewayRPCError
+    from hermes_cli import web_server_sessions
+
+    request = _standalone_request(monkeypatch, tmp_path)
+    _discover(monkeypatch, 'owner-endpoint')
+    sentence = "Title 'Held' is already in use by session holder"
+
+    @asynccontextmanager
+    async def refusing_connect(endpoint=None, subject=None):
+        class Refuser:
+            async def rpc(self, method, **params):
+                raise GatewayRPCError('invalid_title', code=4001,
+                                      data={'reason': 'invalid_title', 'field': 'title', 'detail': sentence})
+        yield Refuser()
+
+    monkeypatch.setattr('hermes_cli.gateway_client.connect_gateway', refusing_connect)
+    with pytest.raises(HTTPException) as exc:
+        await web_server_sessions._mutate_session_request(
+            request, None, 'session-6', request_id='req-6', expected_revision=0,
+            operation='sidebar', payload={'title': 'Held'})
+    assert (exc.value.status_code, exc.value.detail) == (400, sentence)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('title, sentence', [
+    ('Marketplace Watch', "Title 'Marketplace Watch' is already in use by session holder"),
+    ('x' * 101, 'Title too long (101 chars, max 100)'),
+])
+async def test_an_owner_less_rename_refused_for_its_title_is_a_400_with_the_sentence(
+        tmp_path, monkeypatch, caplog, title, sentence):
+    """#160463, the offline store (no gateway owns the home): a held or too-long title is a 400
+    whose detail is the store's sentence, and nothing is renamed. The warning log names the code,
+    never the user's title (gateway/AGENTS.md: no user content in INFO+ logs)."""
+    from hermes_cli import web_server_sessions
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import session_row
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    request = _standalone_request(monkeypatch, tmp_path)
+    _discover(monkeypatch, None)
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        seed_session(db, 'holder', 'desktop', title='Marketplace Watch')
+        seed_messages(db, 'holder', {'role': 'user', 'content': 'a real chat, not an empty ghost that yields its name'})
+        seed_session(db, 's', 'desktop')
+        revision = session_row(db, 's')['runtime_revision']
+
+    with caplog.at_level(logging.INFO, logger='hermes_cli.web_server'):
+        with pytest.raises(HTTPException) as refused:
+            await web_server_sessions._mutate_session_request(
+                request, None, 's', request_id='rename-held', expected_revision=revision,
+                operation='rename', payload={'title': title})
+
+    assert (refused.value.status_code, refused.value.detail) == (400, sentence)
+    logged = [record.getMessage() for record in caplog.records]
+    assert any('invalid_title' in line for line in logged), logged
+    assert not any(title[:20] in line for line in logged), logged
+    with open_persistence(profile_scope(home=tmp_path)) as db:
+        assert session_row(db, 's')['title'] is None
