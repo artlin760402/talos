@@ -240,6 +240,7 @@ function withFailedSendCard(state: ClientSessionState, err: unknown, fallback: s
   const card: ChatMessage = {
     id: `assistant-error-${Date.now()}`,
     role: 'assistant',
+    localOnly: true,
     parts: [],
     error: inlineErrorMessage(err, fallback) || fallback,
     ...ownershipErrorSurface(err),

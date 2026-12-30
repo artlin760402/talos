@@ -74,7 +74,9 @@ const COMPARED_FIELDS = [
   'durationS'
 ] as const
 
-const IGNORED_FIELDS = ['attachmentRefs', 'parts', 'resolvedError', 'serverRowSpan', 'submissionIds'] as const
+//   localOnly — marks a client-synthesized row (no backend row); transcript
+//               retention reads it to keep such rows, nothing paints it
+const IGNORED_FIELDS = ['attachmentRefs', 'localOnly', 'parts', 'resolvedError', 'serverRowSpan', 'submissionIds'] as const
 
 // Compile-time check: every ChatMessagePart discriminant must be handled by
 // chatPartsEquivalent. If @assistant-ui adds a new part type, this fails tsc.
