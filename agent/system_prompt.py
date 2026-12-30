@@ -444,8 +444,8 @@ def _bot_mode_parts(agent: Any) -> list[str]:
     date pinned in a months-long session is misinformation."""
     parts: list[str] = []
     try:
-        from bots.roster_probe import epoch_line, get_bot_mode_protocol_section
-        agent._bot_chat_prompt_owner = is_bot_chat(agent)
+        from bots.roster_probe import epoch_line, get_bot_mode_protocol_section, is_bot_mode_managed
+        agent._bot_chat_prompt_owner = is_bot_mode_managed(agent._hermes_root)
         if not agent._bot_chat_prompt_owner:
             return parts
         # A fresh build must not stamp a process-cached, pre-rename name with today's epoch.

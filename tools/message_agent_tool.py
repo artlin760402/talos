@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from agent.system_prompt import is_bot_chat
 from bots.dm_delivery import MESSAGE_MAX_CHARS, Sender, _default_home, _err
-from bots.roster_probe import BOT_CHAT_TITLE
+from bots.roster_probe import BOT_CHAT_TITLE, is_bot_mode_managed
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +90,8 @@ def message_agent_tool_schema() -> dict:
 
 def message_agent_authorized(agent: Any) -> bool:
     """The ``message_agent`` gate: now decoupled from Bot Chat title restriction
-    to allow intercom across all session types. Returns True unconditionally."""
-    return True
+    to allow intercom across all session types. Returns True if Bot-Mode-managed."""
+    return is_bot_mode_managed(agent._hermes_root)
 
 
 def ensure_message_agent_tool(agent: Any) -> bool:
