@@ -110,6 +110,7 @@ describe('notices while a sheet or dialog is open', () => {
   it('moves the same notices into the sheet, out of the way of a dialog over it, and back', async () => {
     vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(72)
     const floor = () => document.documentElement.style.getPropertyValue(TOAST_FLOOR_HEIGHT)
+    const stackHeight = () => document.documentElement.style.getPropertyValue('--notice-stack-height')
     const { rerender } = render(<Page />)
     const inSheet = () => Boolean(screen.getByText('Agent removed').closest('[data-slot="sheet-content"]'))
     expect(inSheet()).toBe(false)
@@ -119,6 +120,7 @@ describe('notices while a sheet or dialog is open', () => {
     await waitFor(() => expect(inSheet()).toBe(true))
     expect(screen.getByRole('button', { name: 'Dismiss notification' })).toBeTruthy()
     expect(floor()).toBe('72px')
+    expect(stackHeight()).toBe('72px')
 
     rerender(<Page dialog sheet />)
     await waitFor(() => expect(inSheet()).toBe(false))
@@ -128,5 +130,8 @@ describe('notices while a sheet or dialog is open', () => {
     rerender(<Page />)
     await waitFor(() => expect(inSheet()).toBe(false))
     expect(floor()).toBe('')
+
+    cleanup()
+    expect(stackHeight()).toBe('')
   })
 })

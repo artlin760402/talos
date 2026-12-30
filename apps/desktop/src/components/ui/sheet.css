@@ -75,9 +75,18 @@
 
 /* Notices inside an open sheet: its end corner, on top of its footer. It outranks the shell's own places
    (redesign/portal-shell.css, portal-floating.css), which measure the window. */
-:root [data-slot='sheet-content'][data-sheet-side] .hermes-toast-region.hermes-toast-region {
+:root [data-sheet-side] .hermes-toast-region.hermes-toast-region {
   right: 1rem;
   bottom: calc(var(--toast-floor-height, env(safe-area-inset-bottom, 0px)) + 0.75rem);
   left: auto;
   width: min(24rem, calc(100% - 2rem));
+}
+
+/* Actions can end the scrolling content instead of standing in a footer: let it scroll clear of the notices. */
+[data-sheet-side]:has(.hermes-toast-region [data-stack-count]:not([data-stack-count='0']))
+  :is([data-sheet-scroll], .agent-sheet-body)::after {
+  display: block;
+  flex: none;
+  height: calc(var(--notice-stack-height, 0px) + 0.75rem);
+  content: '';
 }

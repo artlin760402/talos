@@ -85,6 +85,7 @@ function partitionNotifications(notifications: AppNotification[]) {
   return { bottomRightStack, defaultStack }
 }
 
+const NOTICE_STACK_HEIGHT = '--notice-stack-height'
 const OPEN_DIALOG = '[data-slot="dialog-content"][data-state="open"]'
 const OPEN_MODAL = `${OPEN_DIALOG}, [data-slot="sheet-content"][data-state="open"]`
 
@@ -140,6 +141,30 @@ function useNoticeHost(sheet: HTMLElement | null) {
   useLayoutEffect(() => () => host.remove(), [host])
 
   return host
+}
+
+/** Publishes how much of its corner the stack takes, so an open sheet can scroll clear of it (ui/sheet.css). */
+function useNoticeStackHeight() {
+  const [stack, setStack] = useState<HTMLElement | null>(null)
+
+  useLayoutEffect(() => {
+    if (!stack) {
+      return
+    }
+
+    const { style } = document.documentElement
+    const publish = () => style.setProperty(NOTICE_STACK_HEIGHT, `${stack.offsetHeight}px`)
+    const observer = new ResizeObserver(publish)
+    observer.observe(stack)
+    publish()
+
+    return () => {
+      observer.disconnect()
+      style.removeProperty(NOTICE_STACK_HEIGHT)
+    }
+  }, [stack])
+
+  return setStack
 }
 
 export function NotificationStack() {
@@ -274,6 +299,7 @@ function BottomRightStack({
   notifications: AppNotification[]
 }) {
   const [expanded, setExpanded] = useState(false)
+  const stackRef = useNoticeStackHeight()
   const older = notifications.slice(1)
 
   useEffect(() => {
@@ -294,6 +320,7 @@ function BottomRightStack({
         'w-[min(24rem,calc(100%-2rem))] flex-col-reverse p-1',
         expanded && 'max-h-[70vh] overflow-y-auto overscroll-contain'
       )}
+      ref={stackRef}
       role="region"
     >
       {older.length > 0 && (
