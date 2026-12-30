@@ -25,9 +25,9 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 from agent.compaction.context_compressor import ContextCompressor
 from agent.compaction.output_reservation import route_output_reservation as _compressor_max_tokens
 from agent.context_engine.host import bind_engine_host, build_stock_compressor, current_context_length
-from agent.agent_init_fallback import (
-    bind_init_fallback_runtime, _fallback_entries, _init_fallback_chain, raise_init_provider_unresolved,
-    walk_init_fallback_chain)
+from agent.agent_init_fallback import (bind_init_fallback_runtime, _fallback_entries, _init_fallback_chain,
+                                       raise_init_provider_unresolved, walk_init_fallback_chain)
+from agent.credential_pool_plugin import routed_client_login
 from agent.agent_init_params import _CALLBACK_PARAMS, _GATEWAY_IDENTITY_PARAMS, _PASSTHROUGH_PARAMS
 from agent.agent_runtime_helpers import _ra
 from agent.iteration_budget import IterationBudget, normalize_budget_warning_ratio
@@ -756,7 +756,7 @@ def _init_fallback_client_kwargs(agent, pick) -> Optional[dict[str, Any]]:
     # per-turn fallback does, on the rung's endpoint (route identity and snapshot follow it).
     agent.base_url = str(pick.client.base_url)
     _key_provider = vars(pick.client).get("_api_key_provider")
-    _init_anthropic_client(agent, _key_provider if callable(_key_provider) else pick.client.api_key,
+    _init_anthropic_client(agent, _key_provider if callable(_key_provider) else routed_client_login(pick.client),
                            agent.base_url, _provider_timeout)
     return None
 
@@ -946,7 +946,7 @@ def _host_default_headers_factory(base_url: str):
 def _client_kwargs_from_routed(client, timeout) -> dict[str, Any]:
     """OpenAI-client kwargs mirroring a router-resolved client, keeping its provider headers
     (SDK stores them in ``_custom_headers``; older/mocked clients expose ``default_headers``)."""
-    kwargs = {"api_key": client.api_key, "base_url": str(client.base_url)}
+    kwargs = {"api_key": routed_client_login(client), "base_url": str(client.base_url)}
     if timeout is not None:
         kwargs["timeout"] = timeout
     headers = (
