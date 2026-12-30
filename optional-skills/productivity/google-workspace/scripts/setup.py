@@ -138,6 +138,16 @@ def install_deps():
 def _ensure_deps():
     """Let PM check imports and stop if activation needs a new process."""
     if pm is None:
+        # pm lives at the hermes-agent repo root, which is not on sys.path when
+        # this script runs standalone; accept an interpreter that already has
+        # the Google libraries (e.g. the Hermes venv) instead of refusing.
+        try:
+            import google.oauth2.credentials
+            import google_auth_oauthlib.flow
+            import googleapiclient.discovery
+            return
+        except ImportError:
+            pass
         print("ERROR: Run this script in the Hermes environment; use hermes setup first.")
         sys.exit(1)
     try:
@@ -443,37 +453,48 @@ def exchange_auth_code(code: str):
     print(f"Profile-scoped token location: {display_hermes_home()}/google_token.json")
 
 
-def revoke():
-    """Revoke stored token and delete it."""
+def revoke() -> bool:
+    """Revoke the stored token with Google and delete it. False = kept, retry."""
     if not TOKEN_PATH.exists():
         print("No token to revoke.")
-        return
+        return True
 
     _ensure_deps()
-    from google.oauth2.credentials import Credentials
-    from google.auth.transport.requests import Request
+    import urllib.parse
+    import urllib.request
 
-    try:
-        creds = Credentials.from_authorized_user_file(str(TOKEN_PATH), SCOPES)
-        if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-
-        import urllib.request
-        urllib.request.urlopen(
-            urllib.request.Request(
-                f"https://oauth2.googleapis.com/revoke?token={creds.token}",
-                method="POST",
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            ),
-            timeout=15,
-        )
-        print("Token revoked with Google.")
-    except Exception as e:
-        print(f"Remote revocation failed (token may already be invalid): {e}")
+    # Read the file directly: google-auth rejects a damaged or incomplete one,
+    # which must still be removable. No refresh first either: revoking the
+    # refresh token also kills its access tokens.
+    payload = _load_token_payload(TOKEN_PATH)
+    revocable = payload.get("refresh_token") or payload.get("token")
+    if revocable:
+        try:
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    "https://oauth2.googleapis.com/revoke",
+                    data=urllib.parse.urlencode({"token": revocable}).encode(),
+                    method="POST",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                ),
+                timeout=15,
+            )
+            print("Token revoked with Google.")
+        except OSError as e:
+            # HTTP 400 invalid_token = already revoked or expired: safe to delete.
+            if getattr(e, "code", None) != 400:
+                print(f"REVOKE_FAILED: {e}")
+                print(f"  Token kept at {TOKEN_PATH}. Retry, or revoke at https://myaccount.google.com/permissions")
+                return False
+            print("Token already invalid at Google.")
+    else:
+        print("No usable token in the file, so nothing was revoked with Google.")
+        print("  Check https://myaccount.google.com/permissions if access was granted.")
 
     TOKEN_PATH.unlink(missing_ok=True)
     PENDING_AUTH_PATH.unlink(missing_ok=True)
     print(f"Deleted {TOKEN_PATH}")
+    return True
 
 
 def main():
@@ -518,7 +539,7 @@ def _run(args):
     elif args.auth_code:
         exchange_auth_code(args.auth_code)
     elif args.revoke:
-        revoke()
+        sys.exit(0 if revoke() else 1)
     elif args.install_deps:
         sys.exit(0 if install_deps() else 1)
 
