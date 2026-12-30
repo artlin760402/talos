@@ -17,6 +17,7 @@ from agent.file_safety import SHELL_RC_FILES
 from approval.detection import parser_budget as _parser_budget
 from approval.detection.parser_budget import _scan_backtick_end, _scan_dollar_paren_end, _scan_shell
 from approval.detection.ansi_c import _is_shell_comment_start, expand_ansi_c_quotes, escape_bytes_as_text
+from approval.detection.chained_commands import _iter_chained_commands
 from approval.detection.git_options import _GIT, _GIT_PUSH, _GIT_PUSH_ARGS, _join_escaped_word_chars
 from approval.detection.config_set import _HERMES_CONFIG_SET_APPROVAL_POLICY
 from approval.detection.env_split import _env_split_payload
@@ -1948,6 +1949,23 @@ def detect_dangerous_command(command: str) -> tuple:
     if description is None:
         return (False, None, None)
     return (True, description, description)
+
+
+def detect_chained_command_keys(command: str) -> list[str]:
+    """Pattern key of each command in a list, judged on its own; empty for a single command. The
+    approval gates require consent for these on top of the first match, so an approved
+    ``docker restart`` cannot wave through the ``git push --force`` chained after it."""
+    try:
+        with _parser_budget.parser_budget(command):
+            chained = list(dict.fromkeys(_iter_chained_commands(command)))
+            if len(chained) == 1:
+                return []
+            # The newline keeps a long part under the length rule the whole command already passed
+            # (_MAX_SEPARATOR_FREE_COMMAND_CHARS applies only to text without a separator).
+            firsts = [next(_iter_dangerous_descriptions(part + "\n"), None) for part in chained]
+    except (_parser_budget.ParserBudgetExceeded, RecursionError):
+        return [_SCAN_INCOMPLETE_DESCRIPTION]
+    return list(dict.fromkeys(key for key in firsts if key))
 
 
 def detect_content_rule_keys(command: str) -> list[str]:
