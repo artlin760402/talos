@@ -89,9 +89,12 @@ def message_agent_tool_schema() -> dict:
 
 
 def message_agent_authorized(agent: Any) -> bool:
-    """The ``message_agent`` gate: now decoupled from Bot Chat title restriction
-    to allow intercom across all session types. Returns True if Bot-Mode-managed."""
-    return is_bot_mode_managed(agent._hermes_root)
+    """The ``message_agent`` gate: decoupled from Bot Chat title restriction
+    but restricted to 1:1 sessions on Bot-Mode-managed installs."""
+    if not is_bot_mode_managed(agent._hermes_root):
+        return False
+    title = getattr(agent, "session_title", "")
+    return not title.startswith("Group:")
 
 
 def ensure_message_agent_tool(agent: Any) -> bool:
