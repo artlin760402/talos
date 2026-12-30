@@ -391,13 +391,25 @@ def is_titleable_user_message(user_message: str, title_preview: str | None = Non
                  or (isinstance(title_preview, str) and is_titleable_user_message(title_preview))))
 
 
+# Markdown code-fence delimiter: ``` or ~~~, optionally followed by an info
+# string (```json, ~~~python). A line that is only a fence carries no intent
+# worth titling — see derive_title.
+_FENCE_LINE_RE = re.compile(r"^\s*(?:`{3,}|~{3,})\s*[\w+.-]*\s*$")
+
+
+def _is_fence_line(line: str) -> bool:
+    """Return whether *line* is nothing but a markdown code-fence delimiter."""
+    return bool(_FENCE_LINE_RE.match(line or ""))
+
+
 def derive_title(user_message: str, title_preview: str | None = None) -> Optional[str]:
-    """Instant title: first meaningful line trimmed to a word boundary. No model, never fails."""
+    """Instant title: first meaningful line, Markdown syntax removed, trimmed to a word boundary.
+    No model, never fails."""
     # Attachment-only opener, no paste preview: a file drop has no topic —
     # refuse rather than name the session after the truncated path (#92068).
     if _attachment_only_opener(user_message) and not is_titleable_user_message(user_message, title_preview):
         return None
-    line = " ".join(_first_line(build_title_input(user_message, title_preview)).split())
+    line = " ".join(_first_prose_line(build_title_input(user_message, title_preview)).split())
     if len(line) > MAX_DERIVED_TITLE_CHARS:
         cut = line[:MAX_DERIVED_TITLE_CHARS]
         space = cut.rfind(" ")
@@ -409,8 +421,61 @@ def _strip_title_prefix(text: str) -> str:
     return text[6:].strip() if text.lower().startswith("title:") else text
 
 
+# Markdown that is syntax, not topic. An opener that starts with an image, a heading or a list
+# marker would otherwise be titled after the markup — ``![](https://…/a.png)`` names the session
+# after a URL. Emphasis stays as typed: ``2**8``, ``src/**/*.ts`` and ``__init__`` use the same
+# characters. Mirrors ``apps/desktop/src/lib/draft-title.ts::stripInlineMarkdown``.
+_MD_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+# ``word[key](arg)`` and ``vec![a](b)`` are code; a link or an image never touches the word before it.
+_MD_IMAGE_RE = re.compile(r"(?<!\w)!\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)")
+_MD_LINK_RE = re.compile(r"(?<![\w!])\[([^\[\]]*[^\[\]\s][^\[\]]*)\]\(\s*(?:mailto:|[^\s()]*/)(?:[^()]|\([^()]*\))*\)")
+_MD_LINE_PREFIX_RE = re.compile(r"^(?:#{1,6}\s+|>\s+|(?:[-*+]|\d{1,3}[.)])\s+(?:\[[ xX]\]\s+)?)+")
+# Stands in for a code span while the other rules run; a noncharacter, so no real text holds it.
+_CODE_MARK = "\uffff"
+
+
+def strip_inline_markdown(line: str) -> str:
+    """Plain text of one Markdown line: image → its alt text, link to a URL or path → its label, leading
+    heading/quote/list markers dropped. A code span loses its backticks and is otherwise literal."""
+    spans: list[str] = []
+
+    def set_aside(match: re.Match[str]) -> str:
+        if match.group(2).isspace():  # "` `" would vanish
+            return match.group(0)
+        spans.append(match.group(2))
+        return f"{_CODE_MARK}{len(spans) - 1}{_CODE_MARK}"
+
+    text = _MD_CODE_RE.sub(set_aside, line.replace(_CODE_MARK, ""))
+    text = _MD_LINE_PREFIX_RE.sub("", text)
+    text = _MD_LINK_RE.sub(r"\1", _MD_IMAGE_RE.sub(r"\1", text))
+    text = re.sub(f"{_CODE_MARK}([0-9]+){_CODE_MARK}", lambda m: spans[int(m.group(1))], text)
+    return " ".join(text.split())
+
+
 def _first_line(text: str) -> str:
     return next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+
+
+def _first_prose_line(text: str) -> str:
+    """First line of the USER's message carrying real prose, Markdown syntax removed. A message that
+    opens with a code fence (```json, ~~~py) or a bare fence would otherwise be titled after the
+    delimiter itself — every such session collides on the same name and accumulates a "#N" suffix
+    from the lineage deduper — and a line that is only markup (an alt-less image) is skipped the same
+    way. A line inside an open fence is code and stays as typed. When nothing is left, the first line
+    stands. The model's own title output keeps ``_first_line``: its *emphasis* is deliberate (#83903)."""
+    fence = ""  # the delimiter that opened the current code block
+    for raw in text.splitlines():
+        line = raw.strip()
+        if _is_fence_line(raw):
+            if not fence:
+                fence = line[:len(line) - len(line.lstrip(line[0]))]
+            elif line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+            continue
+        line = line if fence else strip_inline_markdown(raw.lstrip())
+        if line:
+            return line
+    return _first_line(text)
 
 
 def _extract_json_title(raw: str) -> tuple[Optional[str], bool]:

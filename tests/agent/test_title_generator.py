@@ -2,6 +2,7 @@
 
 import json
 import unicodedata
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1020,3 +1021,21 @@ class TestTitlesThroughTheStorageInterface:
         assert title == "Subagent: Audit the billing module"
         assert handle.sessions.get_title("sess-1") == title
         assert store.method_calls == []
+
+
+class TestDeriveTitleReadsPastMarkdown:
+    """The instant title names the topic, never the markup around it.
+
+    Fence delimiters (12 production sessions were named ``` / ```json, colliding up to "#10"),
+    images (a session named after an image URL), headings, list and quote markers, links and the
+    backticks around code are syntax, not intent. Code, operators, globs and dunder names must come
+    through untouched, so emphasis is never stripped.
+    """
+
+    # The same file drives apps/desktop/src/lib/draft-title.test.ts, so the draft label and the stored title agree.
+    @pytest.mark.parametrize("message, expected", json.loads(
+        (Path(__file__).resolve().parent.parent / "fixtures" / "instant_title_corpus.json").read_text(encoding="utf-8")))
+    def test_the_title_reads_past_markup_and_keeps_everything_else(self, message, expected):
+        from agent.title_generator import derive_title
+
+        assert (derive_title(message) or "") == expected
