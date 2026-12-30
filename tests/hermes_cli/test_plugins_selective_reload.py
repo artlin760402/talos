@@ -1,0 +1,543 @@
+"""Committed plugin updates replace their own tools without disturbing other live registrations."""
+
+import gc
+import json
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_cli import plugins, plugins_loader, plugins_revision
+from hermes_cli.plugins_revision import activate_published, reconcile_publications
+from pm import store
+from pm.store import tree_digest
+from tools.registry import registry
+
+
+def _publish(root: Path, name: str, version: int, extra: str = "", options: str = "", *,
+             before: str = "", schema: str = "{'name': name}") -> None:
+    directory = root / name
+    directory.mkdir(exist_ok=True)
+    (directory / "plugin.yaml").write_text(f"name: {name}\nversion: '1.{version}'\n", encoding="utf-8")
+    (directory / "lazy.py").write_text(f"VALUE = {version}\n", encoding="utf-8")
+    (directory / "__init__.py").write_text(
+        "handles = []\n"
+        "def handler(args):\n"
+        "    '''Return the active version.'''\n"
+        "    from .lazy import VALUE\n"
+        "    return VALUE\n"
+        f"handler.version = {version}\n"
+        "def register(ctx):\n"
+        f"{before}"
+        f"    for name in ('{name}_one', '{name}_two'):\n"
+        f"        handles.append(ctx.register_tool(name, '{name}', {schema}, handler{options}))\n"
+        + extra, encoding="utf-8",
+    )
+    index = root / ".install-metadata.json"
+    records = json.loads(index.read_bytes()) if index.exists() else {}
+    records[name] = {"generation": version, "published_digest": tree_digest(directory)}
+    index.write_text(json.dumps(records), encoding="utf-8")
+
+
+@pytest.fixture
+def active(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    root = home / "plugins"
+    root.mkdir(parents=True)
+    (home / "config.yaml").write_text(
+        "plugins:\n  enabled: [reload_alpha, reload_beta]\n  isolation: in_process\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", lambda: tmp_path / "empty")
+    monkeypatch.setattr(plugins.PluginManager, "_scan_entry_points", lambda self: [])
+    for name in ("reload_alpha", "reload_beta"):
+        _publish(root, name, 1)
+    manager = plugins.PluginManager()
+    try:
+        manager.discover_and_load()
+        assert registry.get_entry("reload_alpha_one").handler({}) == 1
+        yield manager, root
+    finally:
+        manager.unload()
+
+
+def test_managed_handlers_keep_metadata_across_replacement(active):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one").handler
+    _publish(root, "reload_alpha", 2)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+    for version, handler in enumerate((old, registry.get_entry("reload_alpha_one").handler), 1):
+        assert handler.__name__ == handler.__qualname__ == "handler"
+        assert handler.__doc__ == "Return the active version."
+        assert handler.version == handler({}) == version
+
+
+def test_reload_only_committed_tool_set(active):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one")
+    untouched = registry.get_entry("reload_beta_one")
+    observed = []
+    manager.on_plugins_reloaded(observed.append)
+    assert manager.can_reload_tools("reload_alpha")
+    assert not manager.can_reload_tools("not_installed")
+    _publish(root, "reload_alpha", 2)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+    assert observed == [["reload_alpha"]]
+    assert old.handler({}) == 1
+    assert registry.get_entry("reload_alpha_one").handler({}) == 2
+    assert registry.get_entry("reload_alpha_two").handler({}) == 2
+    assert registry.get_entry("reload_beta_one") is untouched
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    _publish(root, "reload_alpha", 3)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+    assert registry.get_entry("reload_alpha_one").handler({}) == 3
+    manager.unload("reload_alpha")
+    assert registry.get_entry("reload_alpha_one") is None
+
+
+@pytest.mark.parametrize("extra", [
+    "    raise RuntimeError('broken candidate')\n",
+    "    ctx.register_hook('pre_tool_call', lambda **kw: None)\n",
+    "    ctx.register_tool('unapproved_tool', 'reload_alpha', {}, lambda args: 3)\n",
+    "    try:\n        ctx.register_tool('unapproved_tool', 'reload_alpha', {}, handler=None)\n"
+    "    except (TypeError, ValueError):\n        pass\n",
+])
+def test_rejected_reload_keeps_the_live_registrations(active, extra):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one")
+    _publish(root, "reload_alpha", 2, extra)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    assert registry.get_entry("reload_alpha_one") is old
+    assert registry.get_entry("unapproved_tool") is None
+    assert not manager.has_hook("pre_tool_call")
+    _publish(root, "reload_alpha", 3)
+    (root / "reload_alpha" / "__init__.py").write_text(
+        "from pathlib import Path\nPath(__file__).with_name('executed').touch()\n", encoding="utf-8")
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    assert registry.get_entry("reload_alpha_one") is old
+    assert not (root / "reload_alpha" / "executed").exists()
+
+
+def test_audit_recovers_an_update_before_its_first_tick_and_only_reloads_changed_tools(active):
+    manager, root = active
+    observed = []
+    manager.on_plugins_reloaded(observed.append)
+    beta = registry.get_entry("reload_beta_one")
+    _publish(root, "reload_alpha", 2)
+    reconcile_publications(manager, audit=True)
+    alpha = registry.get_entry("reload_alpha_one")
+    assert alpha.handler({}) == 2
+    assert registry.get_entry("reload_beta_one") is beta
+
+    _publish(root, "reload_beta", 2)
+    reconcile_publications(manager, audit=False)
+    assert registry.get_entry("reload_beta_one").handler({}) == 2
+    assert registry.get_entry("reload_alpha_one") is alpha
+    reconcile_publications(manager, audit=True)
+    assert observed == [["reload_alpha"], ["reload_beta"]]
+
+
+def _live_tool(name):
+    entry = registry.get_entry(name)
+    assert entry is not None
+    return entry
+
+
+def test_publication_during_forced_scan_keeps_live_plugins(active, monkeypatch):
+    manager, root = active
+    alpha = _live_tool("reload_alpha_one")
+    beta = _live_tool("reload_beta_one")
+    manifests = manager._installed_manifests
+    index = manager._publication_index
+    signature = manager.tree_signature
+    _publish(root, "reload_alpha", 2)
+
+    def publish_during_scan():
+        # Directory manifests have been read, but the scan is still collecting entry points.
+        _publish(root, "reload_alpha", 3)
+        return []
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_scan_entry_points", publish_during_scan)
+        with pytest.raises(BlockingIOError):
+            manager.discover_and_load(force=True)
+    assert _live_tool("reload_beta_one") is beta
+    assert _live_tool("reload_alpha_one") is alpha
+    assert beta.handler({}) == alpha.handler({}) == 1
+    assert manager._discovered and manager._sweep_finished
+    assert manager._installed_manifests is manifests
+    assert manager._publication_index == index
+    assert manager.tree_signature == signature
+    manager.discover_and_load(force=True)
+    assert _live_tool("reload_alpha_one").handler({}) == 3
+
+
+@pytest.mark.parametrize("failure", [
+    "    raise RuntimeError('startup failed')\n",
+    "    raise FileNotFoundError('missing resource after registration')\n",
+    "    ctx.register_hook('pre_tool_call', lambda **kw: None)\n",
+])
+def test_watcher_retries_failed_registration_only_on_request_or_update(active, tmp_path, monkeypatch, failure):
+    manager, root = active
+    previous = _live_tool("reload_alpha_one")
+    calls = tmp_path / "calls"
+    now = 0
+    monkeypatch.setattr(plugins_revision, "time", SimpleNamespace(monotonic=lambda: now), raising=False)
+    _publish(root, "reload_alpha", 2,
+             f"    with open({str(calls)!r}, 'a') as f:\n        f.write('attempt\\n')\n" + failure)
+    reconcile_publications(manager, audit=False)
+    now += 3600
+    reconcile_publications(manager, audit=True)
+    assert calls.read_text().splitlines() == ["attempt"]
+    assert _live_tool("reload_alpha_one") is previous
+    assert activate_published(manager, "reload_alpha") is False
+    now += 3600
+    reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["attempt", "attempt"]
+    assert previous.handler({}) == 1
+    _publish(root, "reload_alpha", 3)
+    reconcile_publications(manager, audit=False)
+    assert _live_tool("reload_alpha_one").handler({}) == 3
+
+
+def test_failed_explicit_preflight_does_not_rearm_rejected_registration(active, tmp_path, monkeypatch):
+    manager, root = active
+    calls = tmp_path / "calls"
+    now = 0
+    monkeypatch.setattr(plugins_revision, "time", SimpleNamespace(monotonic=lambda: now), raising=False)
+    _publish(root, "reload_alpha", 2,
+             f"    with open({str(calls)!r}, 'a') as f:\n        f.write('attempt\\n')\n"
+             "    raise RuntimeError('rejected')\n")
+    reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["attempt"]
+
+    reads = []
+
+    def busy(directory):
+        reads.append(directory)
+        raise BlockingIOError("publication still in progress")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "tree_digest", busy)
+        assert activate_published(manager, "reload_alpha") is False
+    assert reads == [root / "reload_alpha"]
+    now += 3600
+    reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["attempt"]
+
+
+def test_reinstall_resets_generation_without_repeating_failed_registration(active, tmp_path):
+    manager, root = active
+    calls = tmp_path / "calls"
+    failure = (f"    with open({str(calls)!r}, 'a') as f: f.write('attempt\\n')\n"
+               "    raise RuntimeError('rejected')\n")
+    # Reinstalling the same name can restart generation numbering with a new digest.
+    for generation in (5, 1):
+        _publish(root, "reload_alpha", generation, failure)
+        reconcile_publications(manager, audit=False)
+        reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["attempt", "attempt"]
+    assert _live_tool("reload_alpha_one").handler({}) == 1
+
+
+def test_late_failure_cannot_rearm_a_newer_rejected_publication(active, tmp_path, monkeypatch):
+    manager, root = active
+    entered, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(plugins_loader, "_LOAD_TIMEOUT_SECS", 60)
+    monkeypatch.setitem(sys.modules, "reload_test_events", SimpleNamespace(entered=entered, release=release))
+    _publish(root, "reload_alpha", 2,
+             "    from reload_test_events import entered, release\n"
+             "    entered.set()\n"
+             "    assert release.wait(timeout=30)\n"
+             "    raise RuntimeError('older failure')\n")
+    calls = tmp_path / "calls"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        older = pool.submit(activate_published, manager, "reload_alpha")
+        try:
+            assert entered.wait(timeout=10)
+            _publish(root, "reload_alpha", 3,
+                     f"    with open({str(calls)!r}, 'a') as f:\n        f.write('newer\\n')\n"
+                     "    raise RuntimeError('newer failure')\n")
+            reconcile_publications(manager, audit=False)
+            assert calls.read_text().splitlines() == ["newer"]
+            assert not older.done()
+        finally:
+            release.set()
+        assert older.result(timeout=10) is False
+    reconcile_publications(manager, audit=False)
+    assert calls.read_text().splitlines() == ["newer"]
+    assert _live_tool("reload_alpha_one").handler({}) == 1
+
+
+def test_watcher_backs_off_transient_read_errors_then_activates_same_receipt(active, monkeypatch):
+    manager, root = active
+    previous = _live_tool("reload_alpha_one")
+    _publish(root, "reload_alpha", 2)
+    now = 0
+    errors = []
+
+    def unstable_digest(directory):
+        if directory == root / "reload_alpha" and len(errors) < 2:
+            errors.append(now)
+            raise BlockingIOError("publication still in progress")
+        return tree_digest(directory)
+
+    # Advance just the retry clock. Worker deadlines must keep their real monotonic clock.
+    monkeypatch.setattr(plugins_revision, "time", SimpleNamespace(monotonic=lambda: now), raising=False)
+    monkeypatch.setattr(store, "tree_digest", unstable_digest)
+    for now in (0, 30, 60, 120, 179):
+        reconcile_publications(manager, audit=False)
+        assert _live_tool("reload_alpha_one") is previous
+    assert errors == [0, 60]
+    now = 180
+    reconcile_publications(manager, audit=False)
+    assert _live_tool("reload_alpha_one").handler({}) == 2
+
+
+def test_failed_publication_is_not_a_request_for_full_discovery(active):
+    manager, root = active
+    previous = registry.get_entry("reload_alpha_one")
+    _publish(root, "reload_alpha", 2, "    raise RuntimeError('startup failed')\n")
+    assert activate_published(manager, "reload_alpha") is False
+    assert registry.get_entry("reload_alpha_one") is previous
+    assert previous.handler({}) == 1
+
+
+@pytest.mark.parametrize("platforms", ["platforms", "iter(platforms)"])
+def test_replacement_publishes_the_same_contract_it_validated(active, platforms):
+    manager, root = active
+    before = "    platforms = ['telegram']\n    required = ['TOKEN']\n    parameters = {'type': 'object'}\n"
+    schema = "{'name': name, 'parameters': parameters}"
+    _publish(root, "reload_alpha", 2, before=before, schema=schema,
+             options=", requires_env=required, default_platforms=platforms")
+    manager.discover_and_load(force=True)
+    _publish(root, "reload_alpha", 3, before=before, schema=schema,
+             options=f", requires_env=required, default_platforms={platforms}",
+             extra="    platforms.clear()\n    required.clear()\n    parameters.clear()\n")
+    assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+    entry = registry.get_entry("reload_alpha_one")
+    assert entry.handler({}) == 3
+    assert entry.default_platforms == {"telegram"}
+    assert entry.requires_env == ["TOKEN"]
+    assert entry.schema["parameters"] == {"type": "object"}
+
+
+def test_caught_invalid_platforms_cannot_be_retried_as_an_unrestricted_tool(active):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one")
+    _publish(root, "reload_alpha", 2, before=(
+        "    try:\n"
+        "        ctx.register_tool('reload_alpha_one', 'reload_alpha', {'name': 'reload_alpha_one'},\n"
+        "                          handler, default_platforms=None)\n"
+        "    except (TypeError, ValueError):\n"
+        "        pass\n"
+    ))
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    assert registry.get_entry("reload_alpha_one") is old
+
+
+@pytest.mark.parametrize("options", [
+    ", requires_env=['NEW_SECRET']", ", default_platforms=('telegram',)", ", is_async=True",
+    ", description='changed'", ", check_fn=lambda: True",
+    ", strict_args=True", ", validate_args=lambda args: None",
+])
+def test_new_calling_or_availability_contract_requires_fresh_activation(active, options):
+    manager, root = active
+    old = registry.get_entry("reload_alpha_one")
+    _publish(root, "reload_alpha", 2, options=options)
+    assert manager.reload_changed_plugins({"reload_alpha"}) == set()
+    assert registry.get_entry("reload_alpha_one") is old
+
+
+def test_parallel_activation_runs_register_only_once(active, tmp_path):
+    manager, root = active
+    calls = tmp_path / "calls"
+    _publish(root, "reload_alpha", 2,
+             f"    with open({str(calls)!r}, 'a') as f:\n        f.write('registered\\n')\n")
+    barrier = threading.Barrier(4)
+
+    def activate():
+        barrier.wait(timeout=10)
+        return activate_published(manager, "reload_alpha")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert all(pool.map(lambda _: activate(), range(4)))
+    assert calls.read_text().splitlines() == ["registered"]
+
+
+def test_hundred_updates_keep_only_live_handlers_and_their_lazy_imports(active):
+    manager, root = active
+    held = None
+    names = []
+    for generation in range(2, 102):
+        _publish(root, "reload_alpha", generation)
+        assert manager.reload_changed_plugins({"reload_alpha"}) == {"reload_alpha"}
+        names.append(manager._plugins["reload_alpha"].module.__name__)
+        if generation == 2:
+            held = registry.get_entry("reload_alpha_one").handler
+    gc.collect()
+    assert held({}) == 2
+    assert set(names).intersection(sys.modules) == {names[0], names[-1]}
+    del held
+    gc.collect()
+    assert set(names).intersection(sys.modules) == {names[-1]}
+    assert registry.get_entry("reload_alpha_one").handler({}) == 101
+
+
+def _write_receipt(root: Path, name: str, generation: int) -> None:
+    index = root / ".install-metadata.json"
+    records = json.loads(index.read_bytes()) if index.exists() else {}
+    records[name] = {"generation": generation, "published_digest": tree_digest(root / name)}
+    index.write_text(json.dumps(records), encoding="utf-8")
+
+
+def test_published_platform_plugin_live_update_runs_discovery_and_reconciles(tmp_path, monkeypatch):
+    import asyncio
+    from gateway import run_plugin_rewire
+    from hermes_cli import plugins_activation
+
+    home = tmp_path / "home"
+    root = home / "plugins"
+    root.mkdir(parents=True)
+    (home / "config.yaml").write_text(
+        "plugins:\n  enabled: [plat_live]\n  isolation: in_process\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", lambda: tmp_path / "empty")
+    monkeypatch.setattr(plugins.PluginManager, "_scan_entry_points", lambda self: [])
+
+    def publish_platform(version: int) -> None:
+        directory = root / "plat_live"
+        directory.mkdir(exist_ok=True)
+        (directory / "plugin.yaml").write_text(f"name: plat_live\nversion: '1.{version}'\n", encoding="utf-8")
+        (directory / "__init__.py").write_text(
+            f"VERSION = {version}\n"
+            "def register(ctx):\n"
+            "    ctx.register_platform('plat_live_chat', 'PlatLive', "
+            "adapter_factory=lambda cfg: object(), check_fn=lambda: True)\n",
+            encoding="utf-8",
+        )
+        _write_receipt(root, "plat_live", version)
+
+    publish_platform(1)
+    manager = plugins.PluginManager()
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    try:
+        manager.discover_and_load()
+        assert not manager.can_reload_tools("plat_live")
+        assert manager._plugins["plat_live"].module.VERSION == 1
+
+        publish_platform(2)
+        assert activate_published(manager, "plat_live") is None
+
+        old_adapter = object()
+        new_adapter = object()
+        reconcile_calls: list[tuple[object, str]] = []
+
+        class _FakeRunner:
+            adapters = {"plat_live_chat": old_adapter}
+
+            async def reconcile_profile_platforms(self, profile_name, *, reason=""):
+                reconcile_calls.append((profile_name, reason))
+                self.adapters["plat_live_chat"] = new_adapter
+                return {"pending": False}
+
+        runner = _FakeRunner()
+        monkeypatch.setattr(plugins, "get_plugin_manager", lambda: manager)
+        monkeypatch.setattr(plugins, "discover_plugins", lambda force=False: manager.discover_and_load(force=force))
+        monkeypatch.setattr(run_plugin_rewire, "_reconcile_plugin_mcp_servers", lambda r, h: None)
+
+        verb = run_plugin_rewire.reload_plugins_verb(runner, loop, published_only=True)
+        answer = verb({"updated_plugin": "plat_live"})
+        assert answer["reloaded"] is True
+        assert answer["platforms_restarted"] == ["plat_live_chat"]
+        assert reconcile_calls == [(None, "reload-plugins")]
+        assert manager._plugins["plat_live"].module.VERSION == 2
+
+        # Unpublished plugin name is still rejected under published_only=True.
+        assert verb({"updated_plugin": "not_published"})["reloaded"] is False
+
+        # activate_plugin_now succeeds with restart_required=False and no errors.
+        publish_platform(3)
+        runner.adapters["plat_live_chat"] = object()
+        monkeypatch.setattr(plugins_activation, "reload_running_gateway",
+                            lambda *, updated_plugin="": verb({"updated_plugin": updated_plugin}))
+        outcome = plugins_activation.activate_plugin_now("plat_live")
+        assert outcome["gateway_reloaded"] is True
+        assert outcome["restart_required"] is False
+        assert outcome["platforms_restarted"] == ["plat_live_chat"]
+        assert "backend_error" not in outcome
+        assert "gateway_error" not in outcome
+        assert manager._plugins["plat_live"].module.VERSION == 3
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=5)
+        loop.close()
+        manager.unload()
+
+
+def test_published_dashboard_plugin_live_update_runs_discovery_and_remounts(tmp_path, monkeypatch):
+    from hermes_cli import plugins_activation
+
+    home = tmp_path / "home"
+    root = home / "plugins"
+    root.mkdir(parents=True)
+    (home / "config.yaml").write_text(
+        "plugins:\n  enabled: [dash_live]\n  isolation: in_process\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(plugins, "get_bundled_plugins_dir", lambda: tmp_path / "empty")
+    monkeypatch.setattr(plugins.PluginManager, "_scan_entry_points", lambda self: [])
+
+    def publish_dashboard(version: int) -> None:
+        directory = root / "dash_live"
+        directory.mkdir(exist_ok=True)
+        (directory / "plugin.yaml").write_text(
+            f"name: dash_live\nversion: '1.{version}'\ndashboard:\n  api: api.py\n", encoding="utf-8")
+        (directory / "api.py").write_text(f"VERSION = {version}\n", encoding="utf-8")
+        (directory / "__init__.py").write_text(
+            f"VERSION = {version}\n"
+            "def register(ctx):\n"
+            "    ctx.register_hook('post_tool_call', lambda **kw: None)\n",
+            encoding="utf-8",
+        )
+        _write_receipt(root, "dash_live", version)
+
+    publish_dashboard(1)
+    manager = plugins.PluginManager()
+    try:
+        manager.discover_and_load()
+        assert not manager.can_reload_tools("dash_live")
+        assert manager._plugins["dash_live"].module.VERSION == 1
+
+        publish_dashboard(2)
+        assert activate_published(manager, "dash_live") is None
+
+        remount_calls: list[int] = []
+        monkeypatch.setattr(plugins, "get_plugin_manager", lambda: manager)
+        monkeypatch.setattr(plugins, "_join_background_discovery", lambda: None)
+        monkeypatch.setattr(
+            plugins_activation,
+            "_remount_dashboard_apis",
+            lambda: (remount_calls.append(1) or {"remounted": ["dash_live"], "failed": []}),
+        )
+
+        activation, failed = plugins_activation.go_live_outcome("dash_live")
+        assert failed is False
+        assert activation is not None
+        assert remount_calls == [1]
+        assert activation["live_now"]["dashboard_apis"] == ["dash_live"]
+        assert manager._plugins["dash_live"].module.VERSION == 2
+    finally:
+        manager.unload()
+
+
+def test_published_mixed_standalone_plugin_returns_none_from_activate_published(active):
+    manager, root = active
+    _publish(root, "reload_alpha", 2, extra="    ctx.register_hook('post_tool_call', lambda **kw: None)\n")
+    manager.discover_and_load(force=True)
+    assert not manager.can_reload_tools("reload_alpha")
+    _publish(root, "reload_alpha", 3, extra="    ctx.register_hook('post_tool_call', lambda **kw: None)\n")
+    assert activate_published(manager, "reload_alpha") is None

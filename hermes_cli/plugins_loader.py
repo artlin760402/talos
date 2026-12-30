@@ -27,8 +27,9 @@ from home_retirement import per_home
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from registration_lifecycle import replacement_coordinator
 from hermes_cli.plugin_sdk import LegacyNotices, legacy_entry, registration
-from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group
+from hermes_cli.plugins_discovery import ENTRY_POINTS_GROUP, _select_entry_point_group, gate_manifest
 from hermes_cli.plugins_manifest import PluginManifest, manifest_key, portable_mcp_server_name, validate_config_schema
+from hermes_cli.plugins_revision import publication_id, published_sources
 from hermes_cli.plugins_state import _plugin_settings_entry
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -167,6 +168,10 @@ def _evict_modules(module_name: str) -> None:
     plugin. ``pop`` (not ``del``) keeps the snapshot-to-delete window tolerant of a key another
     evictor already removed.
     """
+    previous = sys.modules.get(module_name)
+    archive = vars(previous).get("__plugin_archive__") if isinstance(previous, types.ModuleType) else None
+    if isinstance(archive, _FrozenPackage):
+        archive.discard()
     prefix = f"{module_name}."
     for name in list(sys.modules):  # snapshot first — never iterate the live mapping
         if name == module_name or name.startswith(prefix):
@@ -186,8 +191,12 @@ def evict_home_modules(scope_key: str) -> None:
         bare = {name for name, scope in _BARE_MODULE_SCOPE.items() if scope == scope_key}
         for name in list(sys.modules):  # snapshot, as in _evict_modules
             package = ".".join(name.split(".", 2)[:2])
-            if package in bare or (package.startswith(f"{_NS_PARENT}.") and package.endswith(suffix)):
-                sys.modules.pop(name, None)
+            base = package.partition("__rev_")[0].partition("__attempt_")[0]
+            if base in bare or (package.startswith(f"{_NS_PARENT}.") and base.endswith(suffix)):
+                module = sys.modules.pop(name, None)
+                archive = vars(module).get("__plugin_archive__") if isinstance(module, types.ModuleType) else None
+                if isinstance(archive, _FrozenPackage):
+                    archive.discard()
         for name in bare:
             del _BARE_MODULE_SCOPE[name]
 
@@ -203,12 +212,13 @@ class _PackageSource(importlib.machinery.SourceFileLoader):
     """A completed SDK import belongs to one source tree and profile namespace."""
 
     revision: str | None = None
+    executed_digest: bytes
 
     def get_code(self, fullname: str) -> types.CodeType:
         # Equal-size releases installed within a second share a timestamp-based pyc.
         path = self.get_filename(fullname)
         source = self.get_data(path)
-        digest = hashlib.sha256(source).digest()
+        digest = self.executed_digest = hashlib.sha256(source).digest()
         held = _COMPILED.get(path)
         if held is None or held[0] != digest:
             held = _COMPILED[path] = (digest, self.source_to_code(source, path))
@@ -238,6 +248,18 @@ class _PackageFinder(importlib.machinery.FileFinder):
         return spec
 
 
+def executed_source_changed(module_name: str) -> bool:
+    """Recheck the actual bytes used in this import, never reconstruct a baseline from newer files."""
+    for name, module in sys.modules.copy().items():
+        if module is None or not (name == module_name or name.startswith(module_name + ".")):
+            continue
+        loader = getattr(module, "__loader__", None)
+        if isinstance(loader, _PackageSource):
+            if hashlib.sha256(Path(loader.path).read_bytes()).digest() != loader.executed_digest:
+                return True
+    return False
+
+
 def release_package(module_name: str) -> None:
     """Keep declarative packages importable between activations, including lazy relative imports."""
     package = sys.modules.get(module_name)
@@ -245,10 +267,120 @@ def release_package(module_name: str) -> None:
         _evict_modules(module_name)
 
 
-def load_package(plugin_dir: Path, module_name: str) -> types.ModuleType:
+class _FrozenSource(importlib.machinery.SourceFileLoader):
+    """Compile only the bytes captured for this revision, never a timestamp-matched pyc."""
+
+    def __init__(self, fullname: str, filename: Path, body: bytes):
+        super().__init__(fullname, str(filename))
+        self.body = body
+
+    def get_code(self, fullname: str) -> types.CodeType:
+        return self.source_to_code(self.body, self.path)
+
+
+class _FrozenPackage:
+    """Private import path for one code version, including relative imports made after replacement."""
+
+    def __init__(self, directory: Path, name: str, sources: dict[str, bytes]):
+        self.directory = directory
+        self.name = name
+        self.sources = sources
+        self.paths: set[str] = set()
+
+    def _path(self, relative: str) -> str:
+        # Absolute keys survive invalidate_caches(). __file__ still names the installed file.
+        key = str(self.directory / f".{self.name}" / relative)
+        sys.path_importer_cache[key] = self
+        self.paths.add(key)
+        return key
+
+    def discard(self) -> None:
+        for key in self.paths:
+            if sys.path_importer_cache.get(key) is self:
+                sys.path_importer_cache.pop(key, None)
+
+    def find_spec(self, fullname: str, target: Any = None) -> importlib.machinery.ModuleSpec | None:
+        if fullname != self.name and not fullname.startswith(self.name + "."):
+            return None
+        relative = fullname[len(self.name) + 1:].replace(".", "/")
+        prefix = f"{relative}/" if relative else ""
+        init = prefix + "__init__.py"
+        package = init in self.sources
+        filename = init if package else relative + ".py"
+        if filename in self.sources:
+            path = self.directory / filename
+            loader = _FrozenSource(fullname, path, self.sources[filename])
+            return importlib.util.spec_from_file_location(
+                fullname, path, loader=loader,
+                submodule_search_locations=[self._path(relative)] if package else None)
+        if relative and any(key.startswith(prefix) for key in self.sources):
+            spec = importlib.machinery.ModuleSpec(fullname, None, is_package=True)
+            spec.submodule_search_locations = [self._path(relative)]
+            return spec
+        return None
+
+
+def _versioned_package(plugin_dir: Path, base_name: str, expected_revision: str | None) -> types.ModuleType:
+    from hermes_cli.plugins_revision import reload_revision
+
+    directory = plugin_dir.absolute()
+    sources: dict[str, bytes] = {}
+    revision = reload_revision(directory, sources=sources)
+    if expected_revision is not None and revision != expected_revision:
+        raise ImportError("Plugin source changed during validation")
+    if "__init__.py" not in sources:
+        raise FileNotFoundError(f"No __init__.py in {plugin_dir}")
+    owner = hashlib.sha256(str(directory).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    name = f"{base_name}__rev_{owner}_{revision}"
+    return _import_frozen(directory, name, sources)
+
+
+def _import_frozen(directory: Path, name: str, sources: dict[str, bytes]) -> types.ModuleType:
+    # The per-name import lock prevents another caller observing a half-initialized candidate.
+    from importlib._bootstrap import _ModuleLockManager  # ty: ignore[missing-module-member] -- CPython import lock also detects cross-thread cycles
+
+    with _ModuleLockManager(name):
+        if (current := sys.modules.get(name)) is not None:
+            return current
+        _ensure_parents(name)
+        archive = _FrozenPackage(directory, name, sources)
+        try:
+            spec = archive.find_spec(name)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load plugin {name}")
+            module = importlib.util.module_from_spec(spec)
+            vars(module)["__plugin_archive__"] = archive
+            sys.modules[name] = module
+        except BaseException:
+            # Until publication, _evict_modules cannot find the archive to release its paths.
+            archive.discard()
+            raise
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            _evict_modules(name)
+            raise
+        return module
+
+
+def _ensure_parents(module_name: str) -> None:
+    parts = module_name.split(".")[:-1]
+    for i in range(1, len(parts) + 1):
+        parent = ".".join(parts[:i])
+        if parent not in sys.modules:
+            ns = types.ModuleType(parent)
+            ns.__path__ = []
+            ns.__package__ = parent
+            sys.modules.setdefault(parent, ns)
+
+
+def load_package(plugin_dir: Path, module_name: str, *, category: bool = False,
+                 expected_revision: str | None = None) -> types.ModuleType:
     """Import one directory package. Registration and setup still run on every activation."""
     from hermes_cli.plugin_sdk import _declaration
 
+    if category:
+        return _versioned_package(plugin_dir, module_name, expected_revision)
     init_file = plugin_dir / "__init__.py"
     if not init_file.is_file():
         raise FileNotFoundError(f"No __init__.py in {plugin_dir}")
@@ -258,17 +390,10 @@ def load_package(plugin_dir: Path, module_name: str) -> types.ModuleType:
         if source.revision is not None and source.path == str(init_file):
             from providers.plugin_reload import tree_fingerprint
 
-            if source.revision == tree_fingerprint(plugin_dir):
+            if source.revision == tree_fingerprint(plugin_dir) and not executed_source_changed(module_name):
                 return previous
     _evict_modules(module_name)
-    parts = module_name.split(".")[:-1]
-    for i in range(1, len(parts) + 1):
-        parent = ".".join(parts[:i])
-        if parent not in sys.modules:
-            ns = types.ModuleType(parent)
-            ns.__path__ = []
-            ns.__package__ = parent
-            sys.modules[parent] = ns
+    _ensure_parents(module_name)
     loader = _PackageSource(module_name, str(init_file))
     spec = importlib.util.spec_from_file_location(
         module_name, init_file, loader=loader, submodule_search_locations=[str(plugin_dir)])
@@ -498,6 +623,8 @@ def adopt_published_for(plugin_dir: Path) -> None:
 
 
 class PluginLoaderMixin:
+    _publication_index: dict | None
+    _staged_sources: dict[str, dict[str, bytes] | str]
     legacy_notices: LegacyNotices
     _plugins_reloaded_listeners: list[Callable]
 
@@ -601,7 +728,7 @@ class PluginLoaderMixin:
         retries the import. A failed load disposes its lease (the registry forgets the platform), so without
         this a load that raised or overran its deadline at startup stays down until a forced re-discovery
         (#126356). True when a loader was re-armed."""
-        from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins, gate_manifest
+        from hermes_cli.plugins_discovery import _get_disabled_plugins, _get_enabled_plugins
         with self._discovery_lock, _plugin_home_scope(self.owner_home):
             failed = next((p.manifest for p in self._plugins.values()
                            if p.error and not p.enabled and p.manifest.kind == "platform"
@@ -833,49 +960,67 @@ class PluginLoaderMixin:
             self._plugins[plugin_key] = loaded
             return
         registration_start = len(self._registration_order)
-        module_name = self._policy_module_name(manifest)
+        base_module_name = self._policy_module_name(manifest)
+        in_host = self._runs_in_plugin_host(manifest)
+        managed_package = (
+            self._managed_package(manifest, (self._publication_index or {}).get(plugin_key))
+            if (not in_host and plugin_key not in self._predeclared_modules
+                and manifest.source in {"user", "project", "bundled"}
+                and not self._is_manifest_only_language_pack(manifest))
+            else None
+        )
+        if managed_package is not None:
+            from uuid import uuid4
+
+            version = managed_package[2]
+            module_name = f"{base_module_name}__attempt_{uuid4().hex}__rev_{version[0]}_{version[1][:16]}"
+        else:
+            module_name = base_module_name
         self._track_tool_override_policy(manifest, module_name)
         ctx = PluginContext(manifest, self)
-        in_host = self._runs_in_plugin_host(manifest)
 
         def _import_and_register() -> bool:
             """Import + register() — the part a plugin controls, so the part the deadline covers."""
-            # Declared language packs register before any plugin code runs, inside the same ledger slice
-            # so a failing register() unwinds them too.
-            self._register_declared_locales(manifest, ctx)
-            if in_host and not self._is_manifest_only_language_pack(manifest):
-                self._plugin_host().load(manifest, ctx, module_name=module_name,
-                                         entrypoint=manifest.source not in {"user", "project"})
-                return True
-            # Reuse a deferred platform's already-imported package so its body doesn't run twice.
-            # See #78050.
-            module = self._predeclared_modules.pop(plugin_key, None)
-            if module is None and manifest.source in {"user", "project", "bundled"}:
-                if self._is_manifest_only_language_pack(manifest):
-                    return True  # pure pack: locales/ is the whole plugin, no register() to run
-                module = self._load_directory_module(manifest, module_name=module_name)
-            elif module is None:
-                module = self._load_entrypoint_module(manifest)
-            register_fn = None
-            if module is not None and not isinstance(module, types.ModuleType) and callable(module):
-                # An entry point declared as ``module:function`` resolves to the function object itself via
-                # ``ep.load()``, not its module (#72052).
-                register_fn = module
-                module = sys.modules.get(getattr(register_fn, "__module__", ""))
-            loaded.module = module
-            if register_fn is None:
-                register_fn = registration(module)
-            if register_fn is None:
-                loaded.error = "no register() function"
-                logger.warning("Plugin '%s' has no register() function", manifest.name)
-                from hermes_cli.plugins_overrides import warn_if_override
+            try:
+                # Declared language packs register before any plugin code runs, inside the same ledger slice
+                # so a failing register() unwinds them too.
+                self._register_declared_locales(manifest, ctx)
+                if in_host and not self._is_manifest_only_language_pack(manifest):
+                    self._plugin_host().load(manifest, ctx, module_name=module_name,
+                                             entrypoint=manifest.source not in {"user", "project"})
+                    return True
+                # Reuse a deferred platform's already-imported package so its body doesn't run twice.
+                # See #78050.
+                module = self._predeclared_modules.pop(plugin_key, None)
+                if module is None and manifest.source in {"user", "project", "bundled"}:
+                    if self._is_manifest_only_language_pack(manifest):
+                        return True  # pure pack: locales/ is the whole plugin, no register() to run
+                    module = self._initial_package(manifest, module_name, loaded)
+                elif module is None:
+                    module = self._load_entrypoint_module(manifest)
+                register_fn = None
+                if module is not None and not isinstance(module, types.ModuleType) and callable(module):
+                    # An entry point declared as ``module:function`` resolves to the function object itself via
+                    # ``ep.load()``, not its module (#72052).
+                    register_fn = module
+                    module = sys.modules.get(getattr(register_fn, "__module__", ""))
+                loaded.module = module
+                if register_fn is None:
+                    register_fn = registration(module)
+                if register_fn is None:
+                    loaded.error = "no register() function"
+                    logger.warning("Plugin '%s' has no register() function", manifest.name)
+                    from hermes_cli.plugins_overrides import warn_if_override
 
-                warn_if_override(manifest)  # skipped, not failed: the remedy line still names the copy
-                return False
-            register_fn(ctx)
-            if legacy_entry(module):
-                self.legacy_notices.report(plugin_key, manifest.source)
-            return True
+                    warn_if_override(manifest)  # skipped, not failed: the remedy line still names the copy
+                    return False
+                register_fn(ctx)
+                if legacy_entry(module):
+                    self.legacy_notices.report(plugin_key, manifest.source)
+                return True
+            finally:
+                if managed_package is not None and ctx._load_abandoned:
+                    _evict_modules(module_name)
 
         try:
             if run_with_load_deadline(plugin_key, ctx, _import_and_register):
@@ -909,6 +1054,8 @@ class PluginLoaderMixin:
         # outlive the load attempt (#78050).
         if not loaded.enabled:
             self._predeclared_tools.pop(plugin_key, None)
+            if managed_package is not None:
+                _evict_modules(module_name)
         self._plugins[plugin_key] = loaded
 
     @staticmethod
@@ -1070,6 +1217,47 @@ class PluginLoaderMixin:
             if module_name:
                 return module_name
         return self._directory_module_name(manifest)
+
+    @staticmethod
+    def _managed_package(manifest: PluginManifest, record: Any) -> tuple[Path, dict, tuple[int, str]] | None:
+        if (manifest.source == "user" and manifest.kind == "standalone" and manifest.path
+                and isinstance(record, dict) and record.get("source_archive") is not False
+                and Path(manifest.path) == Path(get_hermes_home()) / "plugins" / manifest.name
+                and (version := publication_id(record)) is not None):
+            return Path(manifest.path), record, version
+        return None
+
+    def _stage_managed_sources(self, staged: dict[str, dict[str, bytes] | str], winners: dict[str, PluginManifest],
+                               index: dict, disabled: set[str], enabled: set[str] | None) -> None:
+        keys = frozenset(winners)
+        for key, manifest in winners.items():
+            package = self._managed_package(manifest, index.get(key))
+            if (package is None or manifest.portable or self._is_manifest_only_language_pack(manifest)
+                    or gate_manifest(manifest, disabled, enabled, keys).action != "load"
+                    or hermes_fit_error(manifest) or self._runs_in_plugin_host(manifest)):
+                continue
+            try:
+                staged[key] = published_sources(*package)
+            except (OSError, ImportError, ValueError) as exc:
+                # Pin the failure too. A teardown callback can change the directory
+                # before activation. Only the publication index invalidates the batch.
+                staged[key] = str(exc)
+
+    def _initial_package(self, manifest: PluginManifest, name: str, loaded: LoadedPlugin) -> types.ModuleType:
+        """Only managed user packages have an installation receipt."""
+        key = manifest_key(manifest)
+        package = self._managed_package(manifest, (self._publication_index or {}).get(key))
+        if package is None:
+            return self._load_directory_module(manifest, module_name=name)
+        directory, record, version = package
+        sources = self._staged_sources.get(key)
+        if isinstance(sources, str):
+            # The normal per-plugin error path records this failure and cleans its ledger.
+            raise ImportError(sources)
+        if sources is None:
+            sources = published_sources(directory, record, version)
+        loaded.publication = version
+        return _import_frozen(directory, name, sources)
 
     def _load_directory_module(
         self, manifest: PluginManifest, *, module_name: Optional[str] = None,

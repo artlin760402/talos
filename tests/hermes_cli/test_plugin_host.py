@@ -46,6 +46,87 @@ def register(ctx):
         manager._plugin_host().shutdown()
 
 
+def test_hosted_engine_only_promotes_a_working_revision(tmp_path, monkeypatch):
+    """The host must notice same-stat edits, keep old proxies alive, and reject a broken factory."""
+    home = _home_with_plugins(tmp_path, monkeypatch, {"engine": """
+from pathlib import Path
+from uuid import uuid4
+from agent.context_engine import ContextEngine
+from .words import WORD
+
+IDENTITY = uuid4().hex
+class Engine(ContextEngine):
+    def __init__(self):
+        if WORD == 'bad':
+            raise ValueError('broken revision')
+    def __dir__(self):
+        if WORD == 'dir':
+            raise ValueError('cannot describe engine')
+        return super().__dir__()
+    @property
+    def name(self): return f"{WORD}:{IDENTITY}"
+    def update_from_response(self, usage): pass
+    def should_compress(self, prompt_tokens=None): return False
+    def compress(self, messages, *args, **kwargs): return messages
+
+if WORD == 'nil':
+    del Engine  # No fallback class for the host to instantiate.
+
+def register(ctx):
+    if WORD in ('nil', 'dir', 'err'):
+        def mark(step):
+            with Path(__file__).with_name('discarded').open('a') as f:
+                f.write(WORD + step)
+        ctx.on_unload(lambda: mark('1'))
+        ctx.on_unload(lambda: mark('2'))
+    if WORD == 'nil':
+        return
+    ctx.register_context_engine(Engine())
+    if WORD == 'err':
+        raise RuntimeError('failed after registration')
+"""})
+    box = home / "plugins" / "engine"
+    host = plugins_mod.get_plugin_manager()._plugin_host()
+
+    def publish(word):
+        path = box / "words.py"
+        path.write_text(f"WORD = {word!r}\n", encoding="utf-8")
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+
+    def load():
+        return host.load_instance(box, module_name="_hermes_user_context_engine.engine",
+                                  capture="register_context_engine", base_ref="agent.context_engine:ContextEngine")
+
+    try:
+        publish("one")
+        first = load()
+        original = first.name
+        assert original.startswith("one:") and load().name == original
+        publish("two")
+        current = load().name
+        assert current.startswith("two:") and first.name == original
+        publish("bad")
+        assert load().name == current
+        discarded = box / "discarded"
+        expected = ""
+        for word in ("err", "nil", "dir"):
+            publish(word)
+            assert load().name == current
+            expected += f"{word}2{word}1"
+            assert discarded.read_text() == expected
+        publish("new")
+        newest = load()
+        identity = newest.name
+        assert identity.startswith("new:")
+        assert first.name == original
+        host._unload("register_context_engine:engine")
+        assert discarded.read_text() == expected
+        reactivated = load()
+        assert reactivated.name.startswith("new:") and reactivated.name != identity
+    finally:
+        host.shutdown()
+
+
 PLATFORM_PLUGIN = '''
 def register(ctx):
     ctx.register_platform("x", "X", adapter_factory=lambda cfg: None, check_fn=lambda: True)
@@ -598,3 +679,107 @@ def register(ctx):
         manager._plugin_host().shutdown()
     assert not (state / "stale-cleanup").exists()
     assert (state / "live-cleanup").exists()
+
+
+_NATIVE_ENGINE = """
+from agent.context_engine import ContextEngine
+from .words import WORD
+
+class Engine(ContextEngine):
+    def __init__(self):
+        if WORD == "bad":
+            raise ValueError("broken native revision")
+    @property
+    def name(self):
+        return f"native:{WORD}"
+    def update_from_response(self, usage): pass
+    def should_compress(self, prompt_tokens=None): return False
+    def compress(self, messages, *args, **kwargs): return [WORD]
+
+def register(ctx):
+    ctx.register_context_engine(Engine())
+"""
+
+
+def test_hosted_category_plugin_with_native_extension_loads_on_first_activation(tmp_path, monkeypatch):
+    home = _home_with_plugins(tmp_path, monkeypatch, {"native_engine": _NATIVE_ENGINE})
+    box = home / "plugins" / "native_engine"
+    (box / "words.py").write_text("WORD = 'one'\n", encoding="utf-8")
+    (box / "helper.pyd").write_bytes(b"fake-native-extension")
+    host = plugins_mod.get_plugin_manager()._plugin_host()
+
+    def load():
+        return host.load_instance(box, module_name="_hermes_user_context_engine.native_engine",
+                                  capture="register_context_engine", base_ref="agent.context_engine:ContextEngine")
+
+    try:
+        first = load()
+        assert first.name == "native:one"
+        assert first.compress([]) == ["one"]
+        # A broken update on the fallback path must not evict the previous working module.
+        (box / "words.py").write_text("WORD = 'bad'\n", encoding="utf-8")
+        retained = load()
+        assert retained.name == "native:one"
+        assert first.compress([]) == ["one"]
+    finally:
+        host.shutdown()
+
+
+def test_hosted_category_plugin_with_symlink_loads_on_first_activation(tmp_path, monkeypatch):
+    home = _home_with_plugins(tmp_path, monkeypatch, {"linked_engine": _NATIVE_ENGINE})
+    box = home / "plugins" / "linked_engine"
+    external = tmp_path / "external_words.py"
+    external.write_text("WORD = 'linked'\n", encoding="utf-8")
+    try:
+        (box / "words.py").symlink_to(external)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable in this environment: {exc}")
+    host = plugins_mod.get_plugin_manager()._plugin_host()
+    try:
+        engine = host.load_instance(box, module_name="_hermes_user_context_engine.linked_engine",
+                                    capture="register_context_engine", base_ref="agent.context_engine:ContextEngine")
+        assert engine.name == "native:linked"
+        assert engine.compress([]) == ["linked"]
+    finally:
+        host.shutdown()
+
+
+def test_hosted_user_provider_with_native_extension_loads_via_capture_profiles(tmp_path):
+    from hermes_cli.plugin_host_child import capture_profiles
+    from hermes_cli.plugins_loader import _evict_modules
+
+    plugin_dir = tmp_path / "native_provider"
+    plugin_dir.mkdir()
+    (plugin_dir / "plugin.yaml").write_text("name: native_provider\nkind: model-provider\n", encoding="utf-8")
+    (plugin_dir / "native_ext.pyd").write_bytes(b"fake-native-extension")
+    (plugin_dir / "__init__.py").write_text(
+        "from providers import register_provider\n"
+        "from providers.base import ProviderProfile\n"
+        "class NativeModel(ProviderProfile):\n"
+        "    pass\n"
+        "register_provider(NativeModel(name='nativemodel', base_url='https://native.example/v1'))\n",
+        encoding="utf-8",
+    )
+    module_name = "_hermes_user_provider_native_ext_test"
+    try:
+        profiles = capture_profiles(str(plugin_dir), module_name)
+        assert [p.name for p in profiles] == ["nativemodel"]
+    finally:
+        _evict_modules(module_name)
+
+
+def test_category_package_loader_still_raises_file_not_found_for_missing_init(tmp_path):
+    from hermes_cli.plugin_host_child import _load_category_package
+    from hermes_cli.plugins_revision import UnfreezablePluginLayout, reload_revision
+
+    empty_dir = tmp_path / "missing_init"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError):
+        _load_category_package(empty_dir, "_hermes_test_missing_init")
+
+    native_dir = tmp_path / "has_native"
+    native_dir.mkdir()
+    (native_dir / "ext.so").write_bytes(b"fake")
+    with pytest.raises(UnfreezablePluginLayout) as exc_info:
+        reload_revision(native_dir, sources={})
+    assert isinstance(exc_info.value, OSError)
