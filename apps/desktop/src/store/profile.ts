@@ -1205,10 +1205,11 @@ function agentIsInFront(connectionId: string, target: string): boolean {
   const descriptor = $connection.get()
 
   if (
-    !descriptor ||
+    descriptor?.registryScoped !== true ||
+    descriptor.connectionId !== connectionId ||
+    normalizeProfileKey(descriptor.profile) !== target ||
     $gateway.get()?.connectionState !== 'open' ||
     activeGatewayConnectionId() !== connectionId ||
-    (descriptor.connectionId || (descriptor.mode === 'local' ? 'local' : '')) !== connectionId ||
     normalizeProfileKey($activeGatewayProfile.get()) !== target
   ) {
     return false
@@ -1216,7 +1217,7 @@ function agentIsInFront(connectionId: string, target: string): boolean {
 
   return (
     normalizeProfileKey(activeGatewayProfileKey()) === target ||
-    (descriptor.sharedPrimary === true && normalizeProfileKey(descriptor.profile) === target)
+    ((descriptor.sharedPrimary === true || descriptor.sharedRemote === true) && isActivePrimary())
   )
 }
 
