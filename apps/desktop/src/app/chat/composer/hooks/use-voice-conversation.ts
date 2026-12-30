@@ -24,6 +24,7 @@ import { clearVoiceSpeechFailure, reportVoiceSpeechUnavailable } from '@/lib/voi
 import { isVoiceStopCommand, isVoiceTaskCancel } from '@/lib/voice-stop-word'
 import { createVoiceTurnClock, type VoiceTurnClock } from '@/lib/voice-timing'
 import { isTtsEcho, MIN_FRAGMENT_LENGTH_FOR_ECHO } from '@/lib/voice-tts-echo'
+import type { WakeUtteranceLease } from '@/lib/wake-audio-handoff'
 import { notify, notifyError } from '@/store/notifications'
 import { $voicePlayback } from '@/store/voice-playback'
 import { $bargeInEnabled, $bargeInThresholdMultiplier, $voiceSilenceMs } from '@/store/voice-prefs'
@@ -84,6 +85,10 @@ interface VoiceConversationOptions {
   /** Awaited right before the mic is opened. Used to let the wake-word listener
    *  fully release the capture device first, so the two never contend. */
   beforeMicOpen?: () => Promise<void> | void
+  /** First-utterance wake handoff, consumed ONCE by the first listening start
+   *  of the conversation (the retained pre-wake PCM replaces that take's mic
+   *  stream). Later turns and explicit starts see null and record normally. */
+  captureLease?: () => WakeUtteranceLease | null
   /** The agent the call was pinned to when it started (null: none pinned, the scope's owner), or
    *  false once the composer no longer resolves to it: that call is ending, so it starts nothing. */
   callOwner?: () => false | null | OwnerScope
@@ -159,6 +164,14 @@ function isTranscribable(result: MicRecording | null, forceTranscribe: boolean):
 /** Back-to-back takes with a dead meter mean the device isn't recovering;
  *  stop and say so rather than re-arm forever. */
 const METER_FAILURE_LIMIT = 2
+
+/** First-utterance wake handoff lease for this take, when the offer is still
+ *  live. The provider is single-consumption: call it once per listening start. */
+function offeredWakeLease(provider?: () => WakeUtteranceLease | null): WakeUtteranceLease | undefined {
+  const lease = provider?.() ?? undefined
+
+  return lease && lease.state === 'offered' ? lease : undefined
+}
 
 /** After a bare stop phrase the loop listens this long for more words before
  *  ending the chat: "Stop. Actually, …" is an interruption plus a new request,
@@ -252,6 +265,7 @@ export function useVoiceConversation({
   parkText,
   focusInput,
   beforeMicOpen,
+  captureLease,
   callOwner
 }: VoiceConversationOptions) {
   const { t } = useI18n()
@@ -281,6 +295,7 @@ export function useVoiceConversation({
   const [status, setStatus] = useState<ConversationStatus>('idle')
   const [muted, setMuted] = useState(false)
   const turnTimeoutRef = useRef<number | null>(null)
+  const leaseTakeRef = useRef({ leased: false, timedOut: false })
   const pendingStartRef = useRef(false)
   const turnClosingRef = useRef(false)
   const meterFailuresRef = useRef(0)
@@ -323,7 +338,6 @@ export function useVoiceConversation({
   voicePromptsRef.current = voicePrompts
   // The card asked aloud (its key): the next utterance answers it.
   const askedPromptRef = useRef<null | string>(null)
-
   /** The utterance answers the card asked aloud: true when it did (nothing else may use it). */
   const answerAskedPrompt = useCallback(async (transcript: string): Promise<boolean> => {
     const prompts = voicePromptsRef.current
@@ -365,15 +379,14 @@ export function useVoiceConversation({
     speak: text => speakVoiceAck(text, ownerRef.current, ackLines(), timing, beginSpokenLine?.() ?? null)
   })
 
-  const beforeMicOpenRef = useRef(beforeMicOpen)
-
+  const callbacksRef = useRef({ beforeMicOpen, captureLease })
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     onInterruptRef.current = onInterrupt
     onSubmitRef.current = onSubmit
     onStopWordRef.current = onStopWord
-    beforeMicOpenRef.current = beforeMicOpen
-  }, [beforeMicOpen, onInterrupt, onStopWord, onSubmit])
+    callbacksRef.current = { beforeMicOpen, captureLease }
+  }, [beforeMicOpen, captureLease, onInterrupt, onStopWord, onSubmit])
 
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
@@ -530,11 +543,24 @@ export function useVoiceConversation({
     setStatus('idle')
   }
 
-  /** Count back-to-back dead-meter takes; true once the device is given up
-   *  on (error shown, loop stopped). A dead meter also drops the shared graph
-   *  so the next take opens a fresh one. */
+  /** Count back-to-back dead-meter takes; true once the device is given up on
+   *  (a clipped or timed-out leased take is abandoned and retried). A dead
+   *  meter also drops the shared graph so the next take opens a fresh one. */
   const meterGaveUp = useCallback(
     (result: MicRecording | null): boolean => {
+      const { timedOut } = leaseTakeRef.current
+      leaseTakeRef.current.leased = false
+      leaseTakeRef.current.timedOut = false
+
+      if (result?.truncated || timedOut) {
+        notifyError(new Error(voiceCopy.tryRecordingAgain), voiceCopy.recordingFailed)
+        if (enabledRef.current && !mutedRef.current && !busyRef.current && statusRef.current !== 'speaking') {
+          pendingStartRef.current = true
+        }
+        setStatus('idle')
+        return true
+      }
+
       const meterFailed = Boolean(result?.meterFailed)
 
       meterFailuresRef.current = meterFailed ? meterFailuresRef.current + 1 : 0
@@ -555,7 +581,7 @@ export function useVoiceConversation({
 
       return true
     },
-    [listener, onFatalError, voiceCopy.microphoneFailed, voiceCopy.recordingFailed]
+    [listener, onFatalError, voiceCopy.microphoneFailed, voiceCopy.recordingFailed, voiceCopy.tryRecordingAgain]
   )
 
   const handleTurn = useCallback(
@@ -701,7 +727,7 @@ export function useVoiceConversation({
     }
 
     try {
-      await beforeMicOpenRef.current?.()
+      await callbacksRef.current.beforeMicOpen?.()
     } catch {
       // A pause failure shouldn't block the user's explicit start.
     }
@@ -736,7 +762,9 @@ export function useVoiceConversation({
     let take: ListenTake | null = null
 
     try {
-      const mic = await listener.ensureMic(voiceCopy, current)
+      // The wake handoff's retained PCM IS this take (single-consumption).
+      const lease = offeredWakeLease(callbacksRef.current.captureLease)
+      const mic = lease ? undefined : await listener.ensureMic(voiceCopy, current)
 
       if (!stillIdle()) {
         return
@@ -744,12 +772,14 @@ export function useVoiceConversation({
 
       take = listener.beginTake(conversation.owner)
       takeRef.current = take
+      leaseTakeRef.current = { leased: Boolean(lease), timedOut: false }
       // VAD tuning mirrors `speech.voice.mode` defaults so the browser loop matches the CLI.
       // The hold is the take's: adaptive on the live transcript while STT streams, else
       // `voice.silence_duration` (seeded by useHermesConfig) when the user set it, else the
       // desktop's tuned 1.25 s.
       await handle.start({
         mic,
+        captureLease: lease,
         silenceLevel: 0.075,
         silenceMs: take.holdMs,
         idleSilenceMs: stopPendingRef.current ? STOP_FOLLOW_UP_MS : IDLE_LISTEN_MS,
@@ -793,7 +823,13 @@ export function useVoiceConversation({
       // the middle of a new listen, cutting it short (or, after enough idle
       // re-listens, wedging the loop into a state it doesn't re-arm from).
       clearTurnTimeout()
-      turnTimeoutRef.current = window.setTimeout(() => void handleTurn(), 60_000)
+      turnTimeoutRef.current = window.setTimeout(() => {
+        if (leaseTakeRef.current.leased) {
+          leaseTakeRef.current.timedOut = true
+        }
+
+        void handleTurn()
+      }, 60_000)
     } catch (error) {
       if (takeRef.current === take) {
         take?.cancel()

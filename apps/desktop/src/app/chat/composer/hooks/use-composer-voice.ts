@@ -1,8 +1,9 @@
+import { backendScopeKey } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { computed } from 'nanostores'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
-import { $apiRequestScope, type OwnerScope } from '@/api/client'
+import { $apiRequestScope, type OwnerScope, resolveOwnerNow } from '@/api/client'
 import { useSessionView } from '@/app/chat/session-view'
 import type { GatewayRequester } from '@/app/contrib/types'
 import { useI18n } from '@/i18n'
@@ -55,7 +56,13 @@ import { $voiceOwner, claimVoice, conversationElsewhere, mintVoiceToken, release
 import { $autoSpeakReplies, $voiceStopPhrase, setAutoSpeakReplies } from '@/store/voice-prefs'
 import { answerVoicePrompt, pendingVoicePrompt, type VoicePrompts, voicePromptSpeech } from '@/store/voice-prompts'
 import { retainVoiceStreamPaint } from '@/store/voice-stream-paint'
-import { pauseWakeWord, resumeWakeAfterVoice } from '@/store/wake-word'
+import {
+  cancelWakeUtteranceOffer,
+  pauseWakeWord,
+  peekWakeUtteranceOffer,
+  resumeWakeAfterVoice,
+  takeWakeUtteranceOffer
+} from '@/store/wake-word'
 
 import { pinFloatingComposerCapture } from '../floating-target'
 import type { ComposerTarget } from '../focus'
@@ -359,6 +366,8 @@ export function useComposerVoice({
   // capture device while the wake listener still holds it makes getUserMedia
   // fail and the conversation never starts listening.
   const wakePauseBarrierRef = useRef<Promise<void> | null>(null)
+  const resolvedOwner = resolveOwnerNow(voiceOwner)
+  const chatOwnerKey = backendScopeKey(resolvedOwner.connectionId, resolvedOwner.profile)
 
   /** Turn the conversation on with the engine `voice.voice_chat_mode` selects,
    *  decided in the same state batch so the other engine never sees a frame of
@@ -392,7 +401,14 @@ export function useComposerVoice({
       }
 
       autoRefusedRef.current = []
-      callOwnerRef.current = snapshotVoiceOwner(voiceActionHost)
+      const owner = snapshotVoiceOwner(voiceActionHost)
+      callOwnerRef.current = owner
+      // A live engine cannot consume the retained PCM: release a pending
+      // offer for this owner so its capture chain is not stranded.
+      const offer = peekWakeUtteranceOffer()
+      if (liveMode && offer?.ownerKey === owner.key) {
+        cancelWakeUtteranceOffer()
+      }
       setActiveLiveMode(liveMode)
       setVoiceConversationActive(true)
       recordFeatureUse('voice_conversation')
@@ -479,6 +495,19 @@ export function useComposerVoice({
     // Before the conversation opens the mic, wait for any in-flight wake.pause
     // to finish releasing the capture device (see wakePauseBarrierRef).
     beforeMicOpen: () => wakePauseBarrierRef.current ?? undefined,
+    // First turn after a wake: hand over the retained pre-wake PCM instead of
+    // opening a stream. Claimed only for the owner the wake was addressed to;
+    // single-consumption — the next turn records normally.
+    captureLease: () => {
+      const offer = peekWakeUtteranceOffer()
+      const owner = callOwnerRef.current
+
+      if (!offer || !owner || offer.ownerKey !== owner.key) {
+        return null
+      }
+
+      return takeWakeUtteranceOffer()?.lease ?? null
+    },
     callOwner: onCall((): false | null | OwnerScope => callOwnerRef.current?.resolved ?? null, false)
   })
 
@@ -663,6 +692,13 @@ export function useComposerVoice({
     if (!voiceConversationActive) {
       // After the conversation hooks filed what the call was saying (their effects run first).
       endSpokenLines()
+      // An unclaimed wake offer for this call is released when the call ends;
+      // its wake pause/resume lifecycle owns re-arming the ear.
+      const owner = callOwnerRef.current
+      const offer = peekWakeUtteranceOffer()
+      if (owner && offer?.ownerKey === owner.key) {
+        cancelWakeUtteranceOffer()
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs on the call's on/off edge only
   }, [voiceConversationActive])
@@ -690,6 +726,11 @@ export function useComposerVoice({
     () => () => {
       if (ownsWakeIndicatorRef.current) {
         clearWakeIndicator()
+      }
+      const owner = callOwnerRef.current
+      const offer = peekWakeUtteranceOffer()
+      if (owner && offer?.ownerKey === owner.key) {
+        cancelWakeUtteranceOffer()
       }
     },
     []
@@ -762,6 +803,10 @@ export function useComposerVoice({
       return
     }
 
+    // Explicit start: the user took the mic by hand, so a pending wake
+    // handoff is abandoned (its retained PCM belongs to a wake turn) and
+    // the conversation records normally.
+    cancelWakeUtteranceOffer()
     startCall()
   }, [conversation, disabled, startCall, voiceConversationActive])
 
@@ -772,20 +817,36 @@ export function useComposerVoice({
 
   // The bindable `composer.dictate` action shares the mic button's callback,
   // including its recording/transcribing state machine. A disabled composer
-  // can stop an active recording, but cannot start one.
+  // can stop an active recording, but cannot start one. An explicit mic start
+  // takes the device away from a pending wake handoff — abandon the offer so
+  // its capture chain releases instead of contending.
   useEffect(
     () =>
-      onComposerDictationRequest(
-        requested => requested === target && (!disabled || voiceStatus === 'recording') && dictate()
-      ),
+      onComposerDictationRequest(requested => {
+        if (requested === target && (!disabled || voiceStatus === 'recording')) {
+          cancelWakeUtteranceOffer()
+          dictate()
+        }
+      }),
     [dictate, disabled, target, voiceStatus]
   )
 
   useEffect(() => {
-    if (target === 'main' && !disabled && takeVoiceConversationStart(voiceStartRequest) && !voiceConversationActive) {
+    if (target !== 'main' || disabled || voiceConversationActive) {
+      return
+    }
+
+    // A wake start aimed at another chat owner belongs to that composer's
+    // start: leave the one-shot request and the offer for it.
+    const offer = peekWakeUtteranceOffer()
+    if (offer && offer.ownerKey !== chatOwnerKey) {
+      return
+    }
+
+    if (takeVoiceConversationStart(voiceStartRequest)) {
       startCall()
     }
-  }, [disabled, startCall, target, voiceConversationActive, voiceStartRequest])
+  }, [chatOwnerKey, disabled, startCall, target, voiceConversationActive, voiceStartRequest])
 
   const resumeWakeIfPaused = useCallback(() => {
     if (!wakePausedRef.current) {
