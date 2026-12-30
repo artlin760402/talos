@@ -1129,20 +1129,20 @@ function storedToolResultMetadata(toolMessage: SessionMessage): ToolResultMetada
   return typeof metadata.inline_diff === 'string' ? { inline_diff: metadata.inline_diff } : undefined
 }
 
-function storedToolPreviewFields(toolMessage: SessionMessage): {
+function storedToolResultFields(toolMessage: SessionMessage): {
   resultRowId?: number
   resultTruncated?: boolean
   resultBytes?: number
   resultChars?: number
 } {
-  if (toolMessage.content_truncated !== true) {
-    return {}
-  }
-
   const rowId = toolMessage.row_id ?? (typeof toolMessage.id === 'number' ? toolMessage.id : undefined)
 
   if (typeof rowId !== 'number' || !Number.isInteger(rowId) || rowId <= 0) {
     return {}
+  }
+
+  if (toolMessage.content_truncated !== true) {
+    return { resultRowId: rowId }
   }
 
   return {
@@ -1209,7 +1209,7 @@ export function applyStoredToolResultToParts(
     storedResultToolName: toolName,
     result: parseStoredToolResult(content),
     toolResultMetadata: storedToolResultMetadata(toolMessage),
-    ...storedToolPreviewFields(toolMessage),
+    ...storedToolResultFields(toolMessage),
     isError: false
   } as ChatMessagePart
 
@@ -1238,7 +1238,7 @@ export function storedToolMessagePart(toolMessage: SessionMessage, fallbackIndex
     completedAt: toolMessage.timestamp,
     result: toolMessage.content !== undefined ? parseStoredToolResult(toolMessage.content) : context ? { context } : {},
     toolResultMetadata: storedToolResultMetadata(toolMessage),
-    ...storedToolPreviewFields(toolMessage),
+    ...storedToolResultFields(toolMessage),
     isError: false
   }
 }
@@ -1314,7 +1314,11 @@ export function withUniqueToolCallIds(messages: ChatMessage[]): ChatMessage[] {
       const uniqueId = `${id}-${message.id}-${index}`
       seen.add(uniqueId)
 
-      return { ...part, toolCallId: uniqueId } as ChatMessagePart
+      return {
+        ...part,
+        storedToolCallId: part.storedToolCallId ?? part.toolCallId,
+        toolCallId: uniqueId
+      } as ChatMessagePart
     })
 
     return changed ? { ...message, parts } : message
@@ -1365,7 +1369,11 @@ export function withUniqueToolCallIdsWithinMessage(message: ChatMessage): ChatMe
     const uniqueId = `${part.toolCallId}-dup-${index}`
     seen.add(uniqueId)
 
-    return { ...part, toolCallId: uniqueId } as ChatMessagePart
+    return {
+      ...part,
+      storedToolCallId: part.storedToolCallId ?? part.toolCallId,
+      toolCallId: uniqueId
+    } as ChatMessagePart
   })
 
   return changed ? { ...message, parts } : message
