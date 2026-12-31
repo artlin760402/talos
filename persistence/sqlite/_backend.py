@@ -38,12 +38,13 @@ from storage_errors import is_disk_full_error, is_fts_scoped_corruption_error, i
 from storage_space import release_reserve
 from storage_user_copy import reserve_release_notice
 
-from . import _registry
+from . import _project_rows, _registry
 from ._holder import StoreHolder
 
 logger = logging.getLogger("hermes_state")
 
 if TYPE_CHECKING:
+    from persistence.conversation.sessions import ProjectSessionRow
     from .admin import SQLiteProfileRepairAdmin, SQLiteStoreAdmin
     from .conversation.sessions import SQLiteSessionRepository
 
@@ -342,6 +343,7 @@ class SQLiteStore:
         self.executor = backend.executor
         self._backend = backend
         self._held: Optional[StoreHolder] = None
+        self._project_rows = _project_rows.ProjectRows()
         self.aio = AwaitableStore(self)
         for attribute in CAPABILITY_ATTRIBUTES:
             factory = _REPOSITORY_FACTORIES.get(attribute)
@@ -361,6 +363,24 @@ class SQLiteStore:
     def serves_same_store(self, other: object) -> bool:
         """Whether ``other`` reads and writes through this handle's holder: the same file and generation."""
         return isinstance(other, SQLiteStore) and self.holder() is other.holder()
+
+    def project_rows(
+        self, reader: SQLiteStore, key: object, scan: Callable[[], tuple[ProjectSessionRow, ...]],
+    ) -> tuple[ProjectSessionRow, ...]:
+        """Share only verified read-only snapshots. A side read never waits for the writer."""
+        side = reader._held
+        if (not reader.read_only or side is None or side._db_file_identity is None
+                or side._conn is None or side._conn.in_transaction):
+            return scan()
+        if self is reader:
+            return _project_rows.profile_rows(side, key, scan)
+        owner = self._held
+        if (owner is None or self.store_path != reader.store_path
+                or owner._db_file_identity != side._db_file_identity):
+            return scan()
+        return self._project_rows.read(
+            key, scan, side._read_busy_timeout_s, lambda preferred: _project_rows.generation(owner, preferred),
+        )
 
     def require_open(self) -> None:
         """Raise ``RuntimeError`` once the backend has closed, as a verb through ``holder`` does; touches no file."""
