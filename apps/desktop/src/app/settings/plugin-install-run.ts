@@ -17,6 +17,8 @@ import {
 import { notify } from '@/store/notifications'
 import type { PluginInstallRequest } from '@/store/plugin-install-request'
 
+import { openPluginCredentialSettings } from './plugin-credential-setup'
+
 export type ProbeResult = Awaited<ReturnType<NonNullable<NonNullable<Window['hermesDesktop']>['probePluginRepo']>>> &
   Pick<AgentPluginInspection, 'capabilities'>
 
@@ -191,13 +193,14 @@ function notifyAgentFollowUps(
   profile: string,
   deps: InstallDeps
 ): void {
-  const firstVar = result.missingEnv?.[0]
+  const missingEnv = result.missingEnv ?? []
+  const firstVar = missingEnv[0]
 
   if (firstVar) {
     notify({
       kind: 'warning',
-      message: deps.copy.missingEnv(name, result.missingEnv!.join(', ')),
-      // Deep-link straight to the credential card instead of leaving the user to hunt through Settings.
+      message: deps.copy.missingEnv(name, missingEnv.join(', ')),
+      // Prefer a complete plugin schema, then the existing messaging/key route.
       action: {
         label: deps.copy.missingEnvAction,
         onClick: async () => {
@@ -206,13 +209,11 @@ function notifyAgentFollowUps(
           }
 
           const route = window.location.hash
-          const destination = await missingKeyPage(firstVar, profile)
-
-          if (!deps.onMachine() || window.location.hash !== route) {
-            return
-          }
-
-          deps.navigate(destination)
+          await openPluginCredentialSettings(result.pluginName, missingEnv, profile, {
+            ...deps,
+            onMachine: () => deps.onMachine() && window.location.hash === route,
+            fallbackRoute: missingKeyPage
+          })
         }
       }
     })
