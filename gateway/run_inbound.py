@@ -1081,7 +1081,7 @@ class GatewayInboundMixin(
     # Idle-path built-ins with bespoke flow (confirmations, prompt rewrites, one-shot MoA), each
     # handled by ``_hm_cmd_<name>`` → ``(handled, result)``; ``(False, None)`` falls through to the agent.
     _HM_CANONICAL_COMMANDS = frozenset({
-        "new", "start", "learn", "plan", "init", "blueprint", "undo", "queue", "steer", "moa",
+        "new", "start", "learn", "plan", "init", "blueprint", "undo", "queue", "steer", "interrupt", "moa",
     })
 
     async def _hm_dispatch_canonical_command(

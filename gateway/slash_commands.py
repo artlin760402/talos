@@ -1436,6 +1436,51 @@ class GatewaySlashCommandsMixin(
             logger.warning("Failed to save tool_progress mode: %s", e)
             return f"{description}\n" + t("gateway.verbose.save_failed", error=e)
 
+    async def _hm_cmd_interrupt(self, event: MessageEvent, source, _quick_key: str):
+        """Idle `/interrupt <prompt>`: there is no run to stop, so send the payload as a turn."""
+        return self._hm_send_payload_as_turn(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            event, "Usage: /interrupt <prompt>"
+        )
+
+    async def _busy_interrupt_command(self, event: MessageEvent, quick_key: str, source):
+        """`/interrupt <prompt>` (alias `/now`): stop the running turn and send the prompt next."""
+        from gateway.run import _AGENT_PENDING_SENTINEL, _INTERRUPT_REASON_STOP
+        from gateway.run_busy import _busy_accepted
+        prompt_text = event.get_command_args().strip()
+        if not prompt_text:
+            return "Usage: /interrupt <prompt>"
+        state = self._peek_session_state(quick_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        running_agent = state.turn.agent if state else None
+        if running_agent is _AGENT_PENDING_SENTINEL:
+            return "Agent is still starting — /interrupt can be used once it's running."
+        event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
+        await _busy_accepted()
+        self._hm_drop_held_input(event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        await self._hm_stop_owner_turn(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            quick_key, arrival=getattr(event, "_relay_arrival", None)
+        )
+        await self._interrupt_and_clear_session(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            quick_key,
+            source,
+            interrupt_reason=_INTERRUPT_REASON_STOP,
+            invalidation_reason="interrupt_command",
+        )
+        # The replacement is queued after the interrupt/clear (which discards the old pending human
+        # input), so it is the next event; any FIFO overflow drains after it, in arrival order.
+        adapter = self._delivery_adapter_for(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        ack = "Interrupted — replacement prompt loaded for the next turn."
+        if adapter is not None:
+            replacement = self._queued_turn_event(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                event, prompt_text, has_media=False
+            )
+            replacement.allow_gateway_control = False
+            if await self._queue_command_turn(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                quick_key, event, replacement, adapter, ack
+            ):
+                return None  # its commit sends the reply
+        logger.info("INTERRUPT for session %s — replacement prompt queued", quick_key)
+        return ack
+
     async def _handle_busy_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /busy — control what happens when messaging while Hermes is working."""
         from gateway.session_setting_commands import local_live, session_busy_mode
