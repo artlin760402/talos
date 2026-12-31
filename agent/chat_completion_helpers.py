@@ -2724,18 +2724,6 @@ class _StreamingCall(StreamingWaitMonitor):
         diag = self.clients.diag = self.agent._stream_diag_init()
         return diag
 
-    def _count_chunk(self, diag, chunk) -> None:
-        """Stamp liveness for a real chunk; diagnostics are best-effort."""
-        self.last_chunk_time["t"] = time.time()
-        self.agent._touch_activity("receiving stream response")
-        with contextlib.suppress(Exception):
-            diag["chunks"] = int(diag.get("chunks", 0)) + 1
-            if diag.get("first_chunk_at") is None:
-                diag["first_chunk_at"] = self.last_chunk_time["t"]
-                api_timing_mark(self.agent, "first_chunk")
-            diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)  # ~3x cheaper than repr()
-            self.agent._note_reasoning_start(chunk)
-
     def _take_chunk(self, diag, chunk, llamacpp: bool) -> bool:
         """Count a real chunk; a llama-server prompt-progress chunk (True) is liveness, no first token."""
         progress = prompt_progress(chunk) if llamacpp else None
@@ -2846,6 +2834,7 @@ class _StreamingCall(StreamingWaitMonitor):
         self.agent._stream_diag_capture_response(self.clients.diag, response)
         self.agent._check_openrouter_cache_status(response)
         self._writer_token = claim_stream_writer(self.agent)
+        self._watch_wire(raw_stream)
         self._reabort_if_cancelled(response)
 
     def _reabort_if_cancelled(self, response: Any) -> None:
@@ -2887,7 +2876,7 @@ class _StreamingCall(StreamingWaitMonitor):
             return False
         # Stamp BEFORE Relay processes the chunk so the watchdog can't cancel
         # a live stream mid-interceptor.
-        self.last_chunk_time["t"] = time.time()
+        self._stamp(self._is_keepalive(chunk))
         return True
 
     def _writer_still_current(self, label: str) -> bool:
@@ -3290,6 +3279,7 @@ class _StreamingCall(StreamingWaitMonitor):
             # Snapshot response diagnostics now so they survive a stream dying before the first event.
             self._quiet(lambda: self.agent._stream_diag_capture_response(_diag, response))
             self._writer_token = claim_stream_writer(self.agent)
+            self._watch_wire(raw_stream)
             self._reabort_if_cancelled(response)
 
         stream = self._set_managed_stream(relay_llm.stream(self.api_kwargs, _open_anthropic_stream,
