@@ -31,7 +31,7 @@ function resting(job: CronJob): boolean {
  * failure is no longer a problem; an overdue slot is a live condition, so it still is.
  */
 export function routineIssue(job: CronJob, nowMs = Date.now()): null | RoutineIssue {
-  if (jobRunInFlight(job)) {
+  if (jobRunInFlight(job) || routinePaused(job)) {
     return null
   }
 
