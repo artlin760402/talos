@@ -16,6 +16,28 @@ from dataclasses import asdict, dataclass
 # requires updating both repos in lockstep.
 CONTRACT_VERSION = 1
 
+# Documented chunking bound (docs/relay-connector-contract.md) used whenever a
+# wire value is missing, non-positive or garbage.
+DEFAULT_MAX_MESSAGE_LENGTH = 4096
+
+# Fallback values for the required fields (the ones with no dataclass default):
+# a payload that is corrupt, not a JSON object, or omits them still yields a
+# descriptor. The fallback names no platform and advertises no optional
+# capability; the relay transport refuses a descriptor with no platform, so a
+# malformed handshake fails over to a re-dial rather than becoming the session
+# default (gateway/relay/ws_transport.py::_on_descriptor).
+_REQUIRED_FIELD_DEFAULTS = {
+    "contract_version": CONTRACT_VERSION,
+    "platform": "",
+    "label": "",
+    "max_message_length": DEFAULT_MAX_MESSAGE_LENGTH,
+    "supports_draft_streaming": False,
+    "supports_edit": False,
+    "supports_threads": False,
+    "markdown_dialect": "plain",
+    "len_unit": "chars",
+}
+
 
 @dataclass(frozen=True)
 class CapabilityDescriptor:
@@ -71,20 +93,32 @@ class CapabilityDescriptor:
         """Deserialize a handshake JSON string; unknown keys ignored, missing keys default.
 
         Trust-boundary normalization (malformed input never breaks the handshake):
-        a non-positive/garbage ``max_message_length`` ("no limit", or hostile)
-        maps to the documented 4096 default so the adapter can always chunk;
-        ``supported_ops`` becomes a tuple of non-empty strings, or () (legacy
-        fallback) when malformed.
+        corrupt JSON, a non-object payload, or missing required fields fall back
+        to the defaults (a descriptor naming no platform and advertising no
+        capability; the relay transport treats that as a failed handshake and
+        re-dials); a non-positive/garbage ``max_message_length`` ("no limit", or
+        hostile) maps to the documented 4096 default so the adapter can always
+        chunk; ``supported_ops`` becomes a tuple of non-empty strings, or ()
+        (legacy fallback) when malformed.
         """
-        raw = json.loads(data)
+        try:
+            raw = json.loads(data)
+        except (TypeError, ValueError):
+            raw = None
         known = cls.__dataclass_fields__  # type: ignore[attr-defined]
-        filtered = {k: v for k, v in raw.items() if k in known}
+        filtered = (
+            {k: v for k, v in raw.items() if k in known}
+            if isinstance(raw, dict)
+            else {}
+        )
+        for name, default in _REQUIRED_FIELD_DEFAULTS.items():
+            filtered.setdefault(name, default)
         if "max_message_length" in filtered:
             try:
                 if int(filtered["max_message_length"]) <= 0:
-                    filtered["max_message_length"] = 4096
+                    filtered["max_message_length"] = DEFAULT_MAX_MESSAGE_LENGTH
             except (TypeError, ValueError):
-                filtered["max_message_length"] = 4096
+                filtered["max_message_length"] = DEFAULT_MAX_MESSAGE_LENGTH
         if "supported_ops" in filtered:
             raw_ops = filtered["supported_ops"]
             filtered["supported_ops"] = (
