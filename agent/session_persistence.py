@@ -10,6 +10,7 @@ from agent.compaction.context_compressor import (
     COMPRESSED_SUMMARY_METADATA_KEY, _DB_PERSISTED_MARKER, ContextCompressor,
     _strip_persistence_markers, drop_shadowed_checkpoints,
 )
+from session_rules.persist_anchor import owns_persist_user_row
 from session_rules.checkpoints import newest_checkpoint_carrier
 from session_rules.turns import user_originated_turn_view, sanitize_context
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static
@@ -79,7 +80,7 @@ def durable_user_row_content(agent, msg: dict, content: Any, api_content: Any) -
     injected, the live bytes ARE the sidecar. Shared by the flush and the turn-start stamp so the stamp
     matches the row the flush wrote."""
     override = getattr(agent, "_persist_user_message_override", None)
-    if _override_replaces_content(msg, content, override):
+    if owns_persist_user_row(agent, msg) and _override_replaces_content(msg, content, override):
         if api_content is None and isinstance(content, str) and content != override:
             api_content = content
         content = _content_with_turn_override(msg, content, override, getattr(agent, "_current_turn_message_uid", None))
@@ -223,7 +224,7 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
     # api_content sidecar: exact bytes sent to the API when they differ from clean content (replay parity).
     api_content = msg.get("api_content") if isinstance(msg.get("api_content"), str) else None
     timestamp = msg.get("timestamp")
-    if is_current_turn_user and role == "user":
+    if is_current_turn_user and role == "user" and owns_persist_user_row(agent, msg):
         content, api_content = durable_user_row_content(agent, msg, content, api_content)
         ov_timestamp = getattr(agent, "_persist_user_message_timestamp", None)
         timestamp = timestamp if ov_timestamp is None else ov_timestamp
@@ -627,7 +628,11 @@ class SessionPersistenceMixin:
 
     def _apply_persist_user_message_override(self, messages: list[dict]) -> None:
         """Rewrite the current-turn user message in place: some paths send an API-only variant that must not
-        leak into transcripts or resumed history."""
+        leak into transcripts or resumed history.
+
+        The row must still be this turn's user row (:func:`owns_persist_user_row`): a context engine that
+        compacted in place during the turn leaves its summary at the anchored index, and that summary is the
+        live context the next request replays."""
         idx = getattr(self, "_persist_user_message_idx", None)
         override = getattr(self, "_persist_user_message_override", None)
         timestamp = getattr(self, "_persist_user_message_timestamp", None)
@@ -636,6 +641,8 @@ class SessionPersistenceMixin:
             return
         msg = messages[idx] if 0 <= idx < len(messages) else None
         if not (isinstance(msg, dict) and msg.get("role") == "user"):
+            return
+        if not owns_persist_user_row(self, msg):
             return
         if _override_replaces_content(msg, msg.get("content"), override):
             msg["content"], spans = _turn_override(
