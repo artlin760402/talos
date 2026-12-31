@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, cast
 
 from agent.completion_notices.awaiting import release, take_ready
-from agent.completion_notices.rendering import OPT_IN_WAKE_TYPES, WAKE_NOTICE_KINDS, should_surface_notification
+from agent.completion_notices.rendering import WAKE_NOTICE_KINDS, should_surface_notification, wakes_when_off
 from agent.i18n import t
 from agent.retry_utils import jittered_backoff
 from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
@@ -733,7 +733,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             async with scope:
                 if not should_surface_notification(evt):
                     continue
-                if self._load_background_notifications_mode() == "off" and evt.get("type") not in OPT_IN_WAKE_TYPES:
+                if self._load_background_notifications_mode() == "off" and not wakes_when_off(evt):
                     continue
                 if evt.get("type") == "heartbeat":
                     from gateway.session_automation import deliver_heartbeat
