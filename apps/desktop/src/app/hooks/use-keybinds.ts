@@ -118,7 +118,7 @@ import {
 } from '@/store/session-switcher'
 import { $portalShell } from '@/store/shell-variant'
 import { toggleStatusbarVisible } from '@/store/statusbar-prefs'
-import { requestThreadPageScroll } from '@/store/thread-scroll'
+import { requestThreadMessageJump, requestThreadPageScroll } from '@/store/thread-scroll'
 import { openNewWindow } from '@/store/windows'
 import { useTheme } from '@/themes/context'
 
@@ -423,6 +423,8 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
     'session.undoArchive': () => deps.undoArchivedSession?.(),
     'conversation.scrollPageUp': () => requestThreadPageScroll(-1, $focusedStoredSessionId.get()),
     'conversation.scrollPageDown': () => requestThreadPageScroll(1, $focusedStoredSessionId.get()),
+    'conversation.jumpToPreviousMessage': () => requestThreadMessageJump(-1, $focusedStoredSessionId.get()),
+    'conversation.jumpToNextMessage': () => requestThreadMessageJump(1, $focusedStoredSessionId.get()),
     // openWorktreeDialog resolves the target. There is no test for a repo
     // here, so the key works from a detached session that sits inside a
     // project, and not only from a session with a repo. When no repo is in
