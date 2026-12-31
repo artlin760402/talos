@@ -29,6 +29,7 @@ from hermes_constants import get_hermes_home, mkdir_under_hermes_home, profile_c
 from tools.mcp.auth import flows as _auth_flows
 from tools.mcp.auth import storage as _auth_storage
 from tools.mcp.auth.flows import OAuthNonInteractiveError, _is_interactive, force_interactive_oauth
+from tools.mcp.auth.refresh import finish_refresh
 from tools.mcp.auth.storage import (
     HermesTokenStorage, _get_token_dir, _model_json, _safe_filename, _write_json, remove_oauth_tokens, served_by_advertised_server,
 )
@@ -1194,7 +1195,9 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                     raise _RefreshCompletedByPeer
                 if self._hermes_live_ttl() and self.context.is_token_valid():
                     raise _RefreshCompletedByPeer
-            return self._prepare_token_request(await super()._refresh_token())
+            request = self._prepare_token_request(await super()._refresh_token())
+            request.extensions["hermes_mcp_refresh"] = True
+            return request
         except BaseException:
             await self._hermes_release_refresh_fence()
             raise
@@ -1737,7 +1740,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         settled = _scope_names(tokens.scope) | (not_granted if asked_with == tokens.access_token else set())
         return _scope_names(needed) <= settled
 
-    async def async_auth_flow(self, request):
+    async def async_auth_flow(self, request, *, refresh_client=None):
         if self._hermes_grant_set_aside and self._hermes_token_due_soon():
             self._hermes_grant_set_aside, self._initialized = False, False
         try:
@@ -1761,6 +1764,9 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
                     except Exception:
                         await inner.aclose()
                         raise
+                    if refresh_client is not None and outgoing.extensions.get("hermes_mcp_refresh"):
+                        outgoing = await finish_refresh(self, refresh_client, outgoing, inner, _OAUTH_REQUEST_TIMEOUT_SECONDS)
+                        continue
                 incoming = yield outgoing
                 if resource_lock_released:
                     await self.context.lock.acquire()
