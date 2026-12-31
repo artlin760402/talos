@@ -188,7 +188,7 @@ import {
   rereadPageAfterResumeBarrier
 } from './resume-barrier-reread'
 import { recoverGoneResume } from './resume-gone'
-import { activateForResume, clearResumeLatches, clearResumeToasts, notifyResumeFailed, type ResumeAttemptOptions } from './resume-latches'
+import { activateForResume, clearResumeLatches, clearResumeToasts, notifyResumeFailed, type ResumeAttemptOptions, useMountedRef } from './resume-latches'
 import {
   ambientResumeConnectionId,
   closeSettingsRoute,
@@ -269,6 +269,7 @@ export function useSessionActions({
 }: SessionActionsOptions) {
   const { t } = useI18n()
   const copy = t.desktop
+  const mountedRef = useMountedRef()
   const resumeRequestRef = useRef(0)
   const createIntentRef = useRef<string | null>(null)
   const transcriptHydrationByRuntimeRef = useRef(new Map<string, symbol>())
@@ -331,8 +332,6 @@ export function useSessionActions({
 
   useEffect(
     () => () => {
-      resumeRequestRef.current += 1
-
       if (pendingGuardTimeoutRef.current != null) {
         clearTimeout(pendingGuardTimeoutRef.current)
       }
@@ -1329,7 +1328,7 @@ export function useSessionActions({
           }
 
           const canRetry = () =>
-            resumedSameSelectedSession && isCurrentResume() && !isSessionRemovalPending(storedSessionId) &&
+            mountedRef.current && resumedSameSelectedSession && isCurrentResume() && !isSessionRemovalPending(storedSessionId) &&
             activeSessionIdRef.current === cachedRuntimeId &&
             runtimeIdByStoredSessionIdRef.current.get(storedSessionId) === cachedRuntimeId
 
@@ -1747,8 +1746,8 @@ export function useSessionActions({
               return
             }
           } catch (error) {
-            // A respawned backend can reject an old runtime id with a 404.
-            // Resume cold then, but keep the cached turn on transport errors.
+            // An idle-reaped backend respawns with new runtime ids, so the cached one
+            // 404s. Resume cold then, but keep the cached turn on transport errors.
             if (!isCurrentResume()) {
               return
             }
@@ -2287,6 +2286,7 @@ export function useSessionActions({
       copy,
       getRouteToken,
       holdSessionTranscriptView,
+      mountedRef,
       requestGateway,
       resetViewSync,
       runtimeIdByStoredSessionIdRef,
