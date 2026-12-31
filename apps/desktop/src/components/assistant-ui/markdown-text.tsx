@@ -60,6 +60,7 @@ import {
 } from '@/lib/media'
 import { isWebKitEngine } from '@/lib/platform'
 import { previewMarkdownHref, previewTargetFromMarkdownHref } from '@/lib/preview-targets'
+import { remarkFenceLineEnding } from '@/lib/remark-fence-line-ending'
 import { remarkSoftBreaks } from '@/lib/remark-soft-breaks'
 import { remarkWrittenListNumbers } from '@/lib/remark-written-list-numbers'
 import { sessionRefFromMarkdownHref } from '@/lib/session-refs'
@@ -130,6 +131,7 @@ const REMARK_PLUGINS = [
   ...Object.values(defaultRemarkPlugins),
   remarkFileLinks,
   remarkTranscriptDirectives,
+  remarkFenceLineEnding,
   remarkSoftBreaks,
   remarkWrittenListNumbers
 ]
@@ -155,9 +157,9 @@ const REHYPE_PLUGINS = [rehypePlainRefusedLinks]
 // Replaces Streamdown's `parseIncompleteMarkdown` (full-text remend per
 // flush) with a tail-bounded repair. Must stay module-scope so the prop
 // identity is stable across renders.
-function preprocessWithTailRepair(text: string): string {
+function preprocessWithTailRepair(text: string, streaming = false): string {
   try {
-    const markdown = preprocessMarkdown(text)
+    const markdown = preprocessMarkdown(text, streaming)
 
     // A single line without repairable syntax needs no completion. Remend
     // also trims a trailing space, even on an otherwise plain line.
@@ -170,6 +172,8 @@ function preprocessWithTailRepair(text: string): string {
     return text
   }
 }
+
+const preprocessStreamingWithTailRepair = (text: string) => preprocessWithTailRepair(text, true)
 
 function MediaAttachment({ path }: { path: string }) {
   // Never auto-read UNC or remote-host file:// media on render (triggers
@@ -1059,7 +1063,7 @@ function MarkdownTextSurface({
               isStreaming ? parseMarkdownIntoBlocksCached : parseSettledMarkdownIntoBlocksCached
             }
             plugins={PLUGINS}
-            preprocess={preprocessWithTailRepair}
+            preprocess={isStreaming ? preprocessStreamingWithTailRepair : preprocessWithTailRepair}
             rehypePlugins={REHYPE_PLUGINS}
             remarkPlugins={REMARK_PLUGINS}
           />
