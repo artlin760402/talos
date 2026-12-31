@@ -3058,6 +3058,8 @@ export interface ProjectTreeNode {
   icon?: string | null
   isAuto?: boolean
   isNoProject?: boolean
+  inArchivedProject?: boolean | null
+  linkedCwds?: string[] | null
   folders?: string[] | null
   sessionCount?: number
   lastActive?: number
