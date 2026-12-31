@@ -44,6 +44,7 @@ from agent.agent_init_memory_provider import _memory_provider_init_kwargs, resol
 from agent.agent_init_session import _publish_session_id, stand_in_interface
 from agent.think_scrubber import StreamingThinkScrubber
 from agent.tool_guardrails import ToolCallGuardrailConfig, ToolCallGuardrailController
+from agent.tool_snapshot import _reinject_authorized_dynamic_tools
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
 from hermes_cli.model_normalize import startup_model
 from hermes_cli.route_identity import normalize_route_base_url, provider_bound_base_url
@@ -976,6 +977,7 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
     agent.tools = agent_tool_surface(agent, tool_schemas.get_tool_definitions(
         enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, quiet_mode=agent.quiet_mode) or [])
     agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools} if agent.tools else set()
+
     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
     # expose kanban_show interactively, and children/cron runs inherit the env var, without
     # owning a task.

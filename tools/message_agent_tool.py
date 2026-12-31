@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 from agent.system_prompt import is_bot_chat
 from bots.dm_delivery import MESSAGE_MAX_CHARS, Sender, _default_home, _err
-from bots.roster_probe import BOT_CHAT_TITLE
+from bots.roster_probe import BOT_CHAT_TITLE, is_bot_mode_managed
 
 logger = logging.getLogger(__name__)
 
@@ -89,20 +89,12 @@ def message_agent_tool_schema() -> dict:
 
 
 def message_agent_authorized(agent: Any) -> bool:
-    """The ``message_agent`` gate: a protocol-enabled agent whose session is a managed
-    Bot-Mode canonical Bot Chat. Session-stable, so it is prompt-cache safe to re-evaluate
-    on every tool-snapshot rebuild. Never raises."""
-    try:
-        if not getattr(agent, "_bot_mode_protocol", True):
-            return False
-        from bots.roster_probe import BOT_CHAT_TITLE, is_bot_mode_managed
-
-        # Managed-install check, NOT section non-emptiness: a SOUL.md carrying the
-        # legacy protocol text gets an empty section but must still get the tool.
-        return _session_title(agent) == BOT_CHAT_TITLE and is_bot_mode_managed(_agent_home(agent))
-    except Exception:  # pragma: no cover — must never break a turn
-        logger.debug("message_agent_authorized failed", exc_info=True)
+    """The ``message_agent`` gate: decoupled from Bot Chat title restriction
+    but restricted to 1:1 sessions on Bot-Mode-managed installs."""
+    if not is_bot_mode_managed(getattr(agent, "_hermes_root", None)):
         return False
+    title = getattr(agent, "session_title", "")
+    return not title.startswith("Group:")
 
 
 def ensure_message_agent_tool(agent: Any) -> bool:
@@ -164,9 +156,7 @@ def message_agent_tool(target: str = "", message: str = "", task_id: Optional[st
             _profile_name as _self_profile_name, _roster, is_bot_mode_managed,
         )
 
-        if _session_title(agent) != BOT_CHAT_TITLE:
-            return _err("message_agent is only available in a Bot Mode 'Bot Chat' session. "
-                        "This session is not one; do not retry.")
+
         if not is_bot_mode_managed(home):
             return _err("This install is not Bot-Mode-managed (no bot roster); "
                         "message_agent is unavailable. Do not retry.")
