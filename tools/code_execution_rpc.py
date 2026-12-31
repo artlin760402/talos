@@ -109,7 +109,10 @@ def _remote_write(env, remote_path: str, content: str, *, atomic: bool = False,
     relies on."""
     encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
     target = shlex.quote(remote_path)
-    write = (f"base64 -d > {target}.tmp && mv -f {target}.tmp {target}"
+    # rm -rf the target and tmp first: if the target is a directory, `mv -f tmp
+    # target` moves tmp INSIDE it with rc 0, so the waiter sees the name and
+    # crashes opening a directory. Atomic replaces the old file anyway.
+    write = (f"rm -rf {target} {target}.tmp && base64 -d > {target}.tmp && mv -f {target}.tmp {target}"
              if atomic else f"base64 -d > {target}")
     cmd = f"umask 077 && {write}"
     if check:
@@ -307,50 +310,153 @@ def _send_reply(env, path: str, tool_result: str) -> str:
     return error
 
 
+def _list_request_files(run, rpc_dir: str, quoted_rpc_dir: str) -> list[str]:
+    """The req_* entries of *rpc_dir*, byte-exact.
+
+    find -print0 so names round-trip byte-exact: ls line-splitting mints a phantom
+    req_<digits> spelling out of a name containing a newline (the phantom passes the
+    name filter but never exists, so it spins forever), and a req_-named directory
+    lists as itself. An unterminated final entry is a truncated capture and is dropped.
+    """
+    res = run(
+        f"find {quoted_rpc_dir} -mindepth 1 -maxdepth 1 -name 'req_*' -print0 2>/dev/null || true",
+        cwd="/", timeout=10)
+    if int(res.get("returncode") or 0) != 0:
+        raise RuntimeError(f"req listing failed (rc={res.get('returncode')})")
+    entries = res.get("output", "").split("\0")
+    if entries and entries[-1] != "":
+        entries.pop()
+    return sorted(f for f in entries
+                  if f and not f.endswith(".tmp") and f.startswith(rpc_dir + "/"))
+
+
+def _request_file_seq(req_file: str) -> str | None:
+    """The <digits> suffix of a req_<digits> filename, else None.
+
+    Only req_<ascii digits> names can correlate to the res_<seq> a requester polls;
+    anything else is unanswerable litter (isascii because str.isdigit() also accepts
+    non-ASCII digits).
+    """
+    req_name = req_file.rsplit("/", 1)[-1]
+    file_seq = req_name[4:] if req_name.startswith("req_") else ""
+    return file_seq if file_seq.isascii() and file_seq.isdigit() else None
+
+
+def _read_request_body(run, req_file: str) -> str | None:
+    """Regular-file gate + size cap: a FIFO would stall the read for the full timeout,
+    and a huge or device-backed file would balloon host memory (RPC reads must keep
+    bounded_capture off). Returns None when the file is unreadable or not regular."""
+    quoted = shlex.quote(req_file)
+    res = run(f"test -f {quoted} && head -c 1048576 {quoted}", cwd="/", timeout=10)
+    if int(res.get("returncode") or 0) != 0:
+        return None
+    return res.get("output", "")
+
+
+def _remove_request(run, path: str, rm_failures: dict[str, int]) -> None:
+    """rm -rf (a req_-named DIRECTORY also passes the name filter, and -f would leave
+    it spinning the loop forever; rm never follows symlinks). A transport error raises
+    to the poll loop; a silent rc!=0 is counted so an undeletable file stops costing
+    remote round-trips every cycle."""
+    res = run(f"rm -rf {shlex.quote(path)}", cwd="/", timeout=5)
+    if not int(res.get("returncode") or 0):
+        rm_failures.pop(path, None)
+    else:
+        rm_failures[path] = rm_failures.get(path, 0) + 1
+        if rm_failures[path] == 3:
+            logger.debug("Giving up removing RPC request %s after 3 tries", path)
+
+
+def _prune_request_memory(dispatched: dict[str, str], missing: dict[str, int],
+                           rm_failures: dict[str, int], listed: set[str]) -> None:
+    """Forget a dispatched request identity only after TWO consecutive missing listings:
+    a transiently truncated or empty listing must not make a surviving same-name request
+    look new and dispatch twice. After that the file is really gone, so a later same-name
+    request (a new stub process reuses seq numbers) dispatches again."""
+    for path in list(dispatched):
+        if path in listed:
+            missing.pop(path, None)
+            continue
+        missing[path] = missing.get(path, 0) + 1
+        if missing[path] >= 2:
+            del dispatched[path]
+            del missing[path]
+    for path in list(rm_failures):
+        if path not in listed:
+            del rm_failures[path]
+
+
+def _parse_request(req_file: str, body: str, rpc_token: str):
+    """The request object when *body* is a JSON object carrying a valid token, else None."""
+    try:
+        request = json.loads(body)
+    except (ValueError, RecursionError):
+        logger.debug("Malformed RPC request in %s", req_file)
+        return None
+    # _rpc_token_ok also refuses a non-dict JSON body (null, 5, [...]).
+    if not _rpc_token_ok(request, rpc_token):
+        logger.debug("Malformed or unauthorized RPC request in %s", req_file)
+        return None
+    return request
+
+
 def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_call_counter: list,
                    max_tool_calls: int, allowed_tools: frozenset, stop_event: threading.Event,
                    rpc_token: str, session_id=None, turn_id=None, conversation_id=None):
     """Poll the remote filesystem for request files and answer them. Background thread; each
     ``env.execute()`` is an independent process, so this is safe alongside the script-execution
-    thread. Malformed or unauthorized requests are removed without a response. A stop of the script reaches
-    the dispatched calls only: an interrupted bridge command would lose a reply or leave its request to run again."""
+    thread. Response names come from the req FILENAME seq (the body seq field is untrusted), and
+    each request is consumed before dispatch so a call runs at most once. Malformed, unauthorized,
+    or unanswerable requests are removed without a response. A stop of the script reaches the
+    dispatched calls only: an interrupted bridge command would lose a reply or leave its request
+    to run again."""
     dispatch = _default_dispatch(task_id, session_id, turn_id, conversation_id)
     run = functools.partial(outside_script_stop, env.execute)
     poll_interval = 0.1
     quoted_rpc_dir = shlex.quote(rpc_dir)
+    dispatched = {}    # req path -> raw body already dispatched (at-most-once)
+    missing = {}       # req path -> consecutive listings a dispatched file was absent
+    rm_failures = {}   # req path -> consecutive rm failures; persistent losers are skipped
+    error_streak = 0
+
     while not stop_event.is_set():
         try:
-            ls_result = run(f"ls -1 {quoted_rpc_dir}/req_* 2>/dev/null || true", cwd="/", timeout=10)
-            output = ls_result.get("output", "").strip()
-            if not output:
-                stop_event.wait(poll_interval)
-                continue
-            req_files = sorted(f for f in (line.strip() for line in output.split("\n"))
-                               if f and not f.endswith(".tmp") and "/req_" in f)
+            req_files = _list_request_files(run, rpc_dir, quoted_rpc_dir)
+            error_streak = 0
+            _prune_request_memory(dispatched, missing, rm_failures, set(req_files))
             for req_file in req_files:
                 if stop_event.is_set():
                     break
+                if rm_failures.get(req_file, 0) >= 3:
+                    continue
+                file_seq = _request_file_seq(req_file)
+                if file_seq is None:
+                    _remove_request(run, req_file, rm_failures)
+                    continue
+                body = _read_request_body(run, req_file)
+                if body is None:
+                    _remove_request(run, req_file, rm_failures)
+                    continue
+                if dispatched.get(req_file) == body:
+                    # The consume-rm failed silently or a listing missed: same request
+                    # re-sighted. Remove it again, but never dispatch it twice. A
+                    # same-name file with a DIFFERENT body is a new request.
+                    _remove_request(run, req_file, rm_failures)
+                    continue
+                request = _parse_request(req_file, body, rpc_token)
+                if request is None:
+                    _remove_request(run, req_file, rm_failures)
+                    continue
+                # Consume BEFORE dispatch: if the response write fails, a surviving req
+                # file would re-run the same side-effecting call every cycle. An rm
+                # transport error raises and retries the still-undispatched request next
+                # cycle (if the rm landed remotely anyway, the file is gone and the
+                # request is dropped; unavoidable without an ack protocol); a silent
+                # rm failure is caught by the dispatched map on the next sighting.
+                _remove_request(run, req_file, rm_failures)
+                dispatched[req_file] = body
+                missing.pop(req_file, None)
                 call_start = time.monotonic()
-                quoted_req_file = shlex.quote(req_file)
-                read_result = run(f"cat {quoted_req_file}", cwd="/", timeout=10)
-                try:
-                    request = json.loads(read_result.get("output", ""))
-                except (ValueError, RecursionError):
-                    logger.debug("Malformed RPC request in %s", req_file)
-                    run(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
-                    continue
-                if not _rpc_token_ok(request, rpc_token):
-                    logger.debug("Unauthorized RPC request in %s", req_file)
-                    run(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
-                    continue
-                seq = request.get("seq", 0)
-                if not isinstance(seq, int):
-                    # A non-int seq cannot form the res_NNNNNN name the caller
-                    # polls; formatting it after dispatch would raise, leave the
-                    # request in place, and replay the tool call every cycle.
-                    logger.debug("RPC request with malformed seq in %s", req_file)
-                    run(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
-                    continue
                 logged = len(tool_call_log)
                 tool_result = _handle_rpc_request(
                     request, allowed_tools=allowed_tools, tool_call_counter=tool_call_counter,
@@ -363,14 +469,15 @@ def _rpc_poll_loop(env, rpc_dir: str, task_id: str, tool_call_log: list, tool_ca
                 # escapes; a strict encode would leave the request in place and
                 # replay the tool call every poll cycle.
                 tool_result = tool_result.encode("utf-8", "backslashreplace").decode("utf-8")
-                try:
-                    undelivered = outside_script_stop(_send_reply, env, f"{rpc_dir}/res_{seq:06d}", tool_result)
-                    if undelivered and len(tool_call_log) > logged:  # the script may ignore it; the agent must not
-                        tool_call_log[-1].setdefault("error", undelivered)
-                finally:  # the call has run: a request left behind would run it again
-                    run(f"rm -f {quoted_req_file}", cwd="/", timeout=5)
+                undelivered = outside_script_stop(_send_reply, env, f"{rpc_dir}/res_{file_seq}", tool_result)
+                if undelivered and len(tool_call_log) > logged:  # the script may ignore it; the agent must not
+                    tool_call_log[-1].setdefault("error", undelivered)
         except Exception as e:
+            error_streak += 1
             if not stop_event.is_set():
-                logger.debug("RPC poll error: %s", e, exc_info=True)
+                if error_streak < 4 or error_streak % 50 == 0:
+                    logger.debug("RPC poll error: %s", e, exc_info=True)
+                stop_event.wait(min(poll_interval * 2 ** min(error_streak, 6), 5.0))
+                continue
         if not stop_event.is_set():
             stop_event.wait(poll_interval)
