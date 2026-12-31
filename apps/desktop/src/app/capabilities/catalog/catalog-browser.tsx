@@ -46,9 +46,9 @@ import { agentCatalogSections, agentCatalogTags, AVAILABLE_PREVIEW } from './age
 import { CatalogAddButton } from './catalog-add-button'
 import { CatalogAlert } from './catalog-alert'
 import { CatalogCard, type CatalogCardVariant } from './catalog-card'
-import { type CatalogEntry, type CatalogKind, useCatalog } from './catalog-data'
+import { type CatalogEntry, type CatalogKind, type CatalogViewKind, useCatalog } from './catalog-data'
 import { CatalogDetail } from './catalog-detail'
-import { CatalogDetailDialog } from './catalog-detail-dialog'
+import { CatalogDetailSheet } from './catalog-detail-sheet'
 import { CatalogDiscovery, ProviderMoreButton, type SourceMore } from './catalog-discovery'
 import { type CatalogDrilldown, CatalogDrilldownHead, useCatalogDrilldown } from './catalog-drilldown'
 import { CatalogFilterBar, CatalogToolbar } from './catalog-filter-bar'
@@ -364,7 +364,7 @@ function CatalogSortSelect({
 
 /** The toolbar's Sort (HADESK-624): a 32px icon button whose menu lists the orders this feed can
  *  offer, with a dot marking a sort the user picked over the kind's default. */
-function CatalogSortMenu({
+export function CatalogSortMenu({
   active,
   checked,
   entries,
@@ -376,7 +376,7 @@ function CatalogSortMenu({
   active: boolean
   checked: CatalogSort
   entries: CatalogEntry[]
-  kind: CatalogKind
+  kind: CatalogViewKind
   onChange: (value: CatalogSortChoice) => void
   query: string
 }) {
@@ -1116,7 +1116,7 @@ function AgentCatalog({
       )}
       <InstalledListLibraryLink label={banner.browse} shown={Boolean(installedOnly)} to={browse} />
       {selected && (
-        <CatalogDetailDialog
+        <CatalogDetailSheet
           onEscapeKeyDown={event => {
             if (onDetailEscape?.()) {
               event.preventDefault()
@@ -1129,7 +1129,7 @@ function AgentCatalog({
           selectedId={selected.id}
         >
           {details}
-        </CatalogDetailDialog>
+        </CatalogDetailSheet>
       )}
     </div>
   )
@@ -1290,7 +1290,7 @@ function CatalogDetailOverlay({
   }
 
   return (
-    <CatalogDetailDialog
+    <CatalogDetailSheet
       onEscapeKeyDown={event => {
         if (onEscape?.()) {
           event.preventDefault()
@@ -1303,7 +1303,7 @@ function CatalogDetailOverlay({
       selectedId={selected.id}
     >
       {details}
-    </CatalogDetailDialog>
+    </CatalogDetailSheet>
   )
 }
 interface CatalogClassicListProps {
@@ -1663,7 +1663,6 @@ export const CatalogBrowser = memo(function CatalogBrowser({
   const details = selected ? (
     <CatalogDetail
       action={entryAction(selected, true, 'detail')}
-      dialog={inDialog}
       entry={selected}
       kind={kind}
       management={renderInstalledDetail?.(selected, inDialog)}
@@ -1672,6 +1671,7 @@ export const CatalogBrowser = memo(function CatalogBrowser({
       onSearch={searchFor}
       onTag={leave.toggleTag}
       related={related}
+      sheet={inDialog}
     />
   ) : null
 

@@ -66,6 +66,7 @@ import { tileOwnerRoute } from '../../session-tile-owner'
 import { useAgentSections } from '../agent-sections'
 import { ProfileGroupHeaderSlot } from '../gateway-groups'
 import { useHiddenAgentCopy } from '../hidden-agent-copy'
+import { $draftOwner } from '../provisional-chats'
 import { SimplifiedBotChatRow, useBotModeLoaded } from '../simplified-bot-chat-row'
 import { SimplifiedGatewayHeader } from '../simplified-gateway-header'
 import {
@@ -293,7 +294,7 @@ const AgentCardHeading = memo(function AgentCardHeading({
   const { t } = useI18n()
   const c = useHiddenAgentCopy()
   const caretRef = useCaretFlip(open)
-  const outlineRef = useAgentOutline(open, deviceOpen)
+  const outlineRef = useAgentOutline(open, deviceOpen && selected)
   const headingRef = useRevealWhenSelected<HTMLDivElement>(selected)
   const connectionHydrating = useStoreSelector($hydratingSecondaryConnections, connections =>
     Boolean(agent.connectionId && connections.has(agent.connectionId))
@@ -547,14 +548,13 @@ function viewedAgentKey(input: {
   activeConnection: ReturnType<typeof $activeConnectionId.get>
   activeProfile: ReturnType<typeof $activeGatewayProfile.get>
   allSessions: SessionInfo[]
-  focused: null | string
+  focused: string
   owner: null | string
   tiles: ReturnType<typeof $sessionTiles.get>
 }): string {
   const { focused } = input
-  const viewedOwner = focused
-    ? (tileOwnerRoute(input.tiles, input.allSessions, focused) ?? knownSessionOwner(input.allSessions, focused))
-    : undefined
+  const viewedOwner =
+    tileOwnerRoute(input.tiles, input.allSessions, focused) ?? knownSessionOwner(input.allSessions, focused)
 
   const viewedProfile =
     typeof viewedOwner === 'string'
@@ -744,17 +744,23 @@ export function PortalAgentGroups(props: PortalAgentGroupsProps) {
   }
 
   // Read once for the list, as the one key it comes to: a click inside the same agent draws nothing
-  // here, and one that changes agents draws the card it leaves and the card it lands on.
-  const viewedKey = useStoresSelector([$focusedStoredSessionId, $sessionTiles], () =>
-    viewedAgentKey({
-      activeConnection,
-      activeProfile,
-      allSessions: props.allSessions,
-      focused: $focusedStoredSessionId.get(),
-      owner,
-      tiles: $sessionTiles.get()
-    })
-  )
+  // here, and one that changes agents draws the card it leaves and the card it lands on. With no
+  // chat focused, it is the agent the empty draft is for.
+  const viewedKey = useStoresSelector([$focusedStoredSessionId, $sessionTiles, $draftOwner], () => {
+    const focused = $focusedStoredSessionId.get()
+    const draft = $draftOwner.get()
+
+    return focused
+      ? viewedAgentKey({
+          activeConnection,
+          activeProfile,
+          allSessions: props.allSessions,
+          focused,
+          owner,
+          tiles: $sessionTiles.get()
+        })
+      : agentSidebarKey({ connectionId: draft.connectionId ?? owner, profile: draft.profile })
+  })
 
   const isHidden = (agent: SimplifiedAgent) => hidden.has(agentKey(agent))
 
