@@ -19,6 +19,7 @@ import sys
 import threading
 import types
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Union
@@ -52,8 +53,49 @@ _ABANDONED_LOADERS: list[threading.Thread] = []
 _ABANDONED_LOADERS_LOCK = threading.Lock()
 # Guards creating a manager's plugin host, so concurrent first callers share one host process.
 _PLUGIN_HOST_CREATE_LOCK = threading.Lock()
-# PluginContexts of the outermost deadline-bounded load; set only inside its worker.
-_IN_PLUGIN_LOAD: contextvars.ContextVar[Optional[list[PluginContext]]] = contextvars.ContextVar(
+
+
+# Lock ownership follows the thread, even after retirement removes a manager
+# from the cache. A copied context must never inherit the parent's locks.
+_discovery = threading.local()
+
+
+class DiscoveryLock:
+    """Reentrant manager lock tracking discovery across nested managers on this thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if not self._lock.acquire(blocking, timeout):
+            return False
+        _discovery.depth = getattr(_discovery, "depth", 0) + 1
+        return True
+
+    def release(self) -> None:
+        self._lock.release()
+        _discovery.depth -= 1
+
+    def _is_owned(self) -> bool:
+        """Per-manager ownership differs from the thread's aggregate discovery depth."""
+        return self._lock._is_owned()  # ty: ignore[missing-attribute] -- RLock ownership probe
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+@dataclass
+class _PluginLoadScope:
+    """Copied contexts share the deadline only for the lifetime of the outer load."""
+
+    contexts: list[PluginContext]
+    active: bool = True
+
+
+_IN_PLUGIN_LOAD: contextvars.ContextVar[Optional[_PluginLoadScope]] = contextvars.ContextVar(
     "hermes_plugin_load_scope", default=None,
 )
 
@@ -62,9 +104,27 @@ class PluginLoadTimeout(Exception):
     """Raised on the loading thread when a plugin's import + ``register()`` overran its deadline."""
 
 
+def _active_load() -> Optional[_PluginLoadScope]:
+    scope = _IN_PLUGIN_LOAD.get()
+    return scope if scope is not None and scope.active else None
+
+
 def in_plugin_load_worker() -> bool:
     """True on a deadline worker thread; re-entrant discovery from there must not block on its own parent."""
-    return _IN_PLUGIN_LOAD.get() is not None
+    return _active_load() is not None
+
+
+def in_plugin_discovery() -> bool:
+    """Discovery owners and workers joined by those owners cannot wait for a YAML writer."""
+    # By thread as well: a plugin host builds its base context from an empty one, which hides _IN_PLUGIN_LOAD.
+    load = getattr(_discovery, "load", None)
+    return getattr(_discovery, "depth", 0) > 0 or in_plugin_load_worker() or (load is not None and load.active)
+
+
+def plugin_load_parent_holds(lock: object) -> bool:
+    """Nested loads run inline, so only the outer worker's parent is waiting in join()."""
+    scope = _active_load()
+    return scope is not None and scope.contexts[0]._manager._discovery_lock is lock
 
 
 def _resolve_plugin_load_timeout() -> float:
@@ -115,13 +175,13 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     reason and disposes whatever was registered before the hang.
     """
     # Re-entrant load on our own deadline worker: run inline; the outer deadline covers it.
-    outer_scope = _IN_PLUGIN_LOAD.get()
+    outer_scope = _active_load()
     if outer_scope is not None:
-        outer_scope.append(ctx)
+        outer_scope.contexts.append(ctx)
         try:
             return fn()
         finally:
-            outer_scope.remove(ctx)
+            outer_scope.contexts.remove(ctx)
     timeout = _resolve_plugin_load_timeout()
     if timeout <= 0:
         return fn()
@@ -129,15 +189,18 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     outcome: list[Any] = []
     failure: list[BaseException] = []
 
-    scope = [ctx]
+    scope = _PluginLoadScope([ctx])
 
     def _worker() -> None:
+        _discovery.load = scope
         token = _IN_PLUGIN_LOAD.set(scope)
         try:
             outcome.append(fn())
         except BaseException as exc:  # re-raised on the loading thread, KeyboardInterrupt included
             failure.append(exc)
         finally:
+            # reset() alone cannot invalidate a context copied by register() for later use.
+            scope.active = False
             _IN_PLUGIN_LOAD.reset(token)
 
     worker = threading.Thread(
@@ -146,7 +209,7 @@ def run_with_load_deadline(plugin_key: str, ctx: PluginContext, fn: Callable[[],
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
-        for loaded_ctx in scope:
+        for loaded_ctx in scope.contexts:
             loaded_ctx._abandon_load()
         with _ABANDONED_LOADERS_LOCK:
             _ABANDONED_LOADERS.append(worker)
@@ -643,6 +706,7 @@ class PluginLoaderMixin:
                         return
                     self._load_plugin_scoped(_manifest)
 
+            _loader.runs_under = self._discovery_lock  # ty: ignore[missing-attribute] -- the PluginManager host owns it
             previous = platform_registry.snapshot_registration(platform_name, scope=scope)
             platform_registry.register_deferred(platform_name, _loader, scope=scope)
             # Lets the gateway config pass recognise an env-only setup (sms: TWILIO_*) without
