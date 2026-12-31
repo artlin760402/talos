@@ -1371,7 +1371,8 @@ def compress_after_tool_results(
     _compressor = agent.context_compressor
     # A new checkpoint must reach the provider before stale usage can trigger
     # local compression, overflow warnings, or destructive tool-result pruning.
-    if _awaiting_real_usage(_compressor):
+    from agent.encrypted_content import has_oversized_latest_checkpoint
+    if _awaiting_real_usage(_compressor) or has_oversized_latest_checkpoint(agent, messages):
         return _verdict(False)
     # Real usage decides: the anchor is the provider's last prompt count plus a rough delta for
     # ONLY the tool results appended since (the raw last_prompt_tokens ignores them). Right after
