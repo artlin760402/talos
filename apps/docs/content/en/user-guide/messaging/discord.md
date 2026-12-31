@@ -352,7 +352,9 @@ discord:
 
 An omitted or empty list (`[]`) leaves `allow_bots` unchanged. A nonempty list narrows `mentions` or `all` to those exact IDs. Listing a sender never enables bot input on its own. Human allowlists, roles and pairing cannot admit an unlisted bot.
 
-The same list filters new messages, recovered messages, channel history and the text and files of replied-to messages. In `mentions` mode a listed bot's earlier messages can provide context even without a mention. Editing the list takes effect on the next check without reconnecting.
+The native Discord adapter uses one list for new messages, recovered messages, channel history and the text and files of replied-to messages. In `mentions` mode a listed bot's earlier messages can provide context even without a mention. Editing the list takes effect on the next check without reconnecting.
+
+If you use the gateway relay connector, it sends no Discord bot flag. The gateway can apply the list only to senders identified as bots in `platforms.relay.extra.discord.bot_users` or `platforms.relay.extra.bot_users`. It cannot filter individual authors out of context or quotes already assembled by the connector.
 
 After an admitted bot mention, Hermes briefly accepts unmentioned follow-ups from **that same bot in that same channel or thread**. Text follow-ups enter the existing text batcher, so a rapidly split response can reach the agent together without repeating the tag on every part. No special sender protocol or part markers are required.
 
