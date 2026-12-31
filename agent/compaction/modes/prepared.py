@@ -73,7 +73,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -505,6 +505,72 @@ def _worker_copy(compressor: Any) -> Any:
     return worker
 
 
+_LOCAL_SINGLE_GPU_PROVIDERS = frozenset({"ollama", "ollama-launch", "lmstudio", "lm-studio", "lm_studio"})
+_LOCAL_SINGLE_GPU_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_LOCAL_SINGLE_GPU_PORTS = frozenset({11434, 1234, 8080, 9931, 18434})
+
+
+@runtime_checkable
+class _ProviderHost(Protocol):
+    provider: Any
+
+
+@runtime_checkable
+class _RequestedProviderHost(Protocol):
+    requested_provider: Any
+
+
+@runtime_checkable
+class _BaseUrlHost(Protocol):
+    base_url: Any
+
+
+def _endpoint_is_local_single_gpu(provider: str, base_url: str = "", requested_provider: str = "") -> bool:
+    """True when ``(provider, requested_provider, base_url)`` targets a local single-GPU backend."""
+    from hermes_cli.local_runtime.capabilities import is_managed_provider
+    from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
+
+    p = (provider or "").strip().lower()
+    rp = (requested_provider or "").strip().lower()
+    url = (base_url or "").strip()
+    local_aliases = _LOCAL_SINGLE_GPU_PROVIDERS | LLAMACPP_ALIASES
+    if p in local_aliases or rp in local_aliases:
+        return True
+    if is_managed_provider(p, url):
+        return True
+    if url:
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port == 11434 or (host in _LOCAL_SINGLE_GPU_HOSTS and port in _LOCAL_SINGLE_GPU_PORTS):
+            return True
+    return False
+
+
+def _is_local_single_gpu_route(agent: Any) -> bool:
+    """True when the effective background compression route targets a local single-GPU backend."""
+    from agent.auxiliary_client import _get_auxiliary_task_config
+
+    aux_cfg = _get_auxiliary_task_config("compression")
+    if isinstance(aux_cfg, dict):
+        aux_provider = str(aux_cfg.get("provider") or "").strip().lower()
+        aux_base_url = str(aux_cfg.get("base_url") or "").strip()
+        if aux_provider and aux_provider not in ("auto", "main"):
+            return _endpoint_is_local_single_gpu(aux_provider, aux_base_url)
+
+    provider = str(agent.provider or "").strip() if isinstance(agent, _ProviderHost) else ""
+    requested_provider = (
+        str(agent.requested_provider or "").strip() if isinstance(agent, _RequestedProviderHost) else ""
+    )
+    base_url = str(agent.base_url or "").strip() if isinstance(agent, _BaseUrlHost) else ""
+    return _endpoint_is_local_single_gpu(provider, base_url, requested_provider)
+
+
 def _blocked_for_platform(agent: Any, origin: str) -> bool:
     """A turn-end pass in a session that ends with its turn (a cron run, a delegated child, a one-shot) is never
     used."""
@@ -849,7 +915,7 @@ class PreparedCompaction:
             return True  # compression off, or another path (Codex app-server, server-side) owns compaction
         if agent._persist_disabled:
             return True  # a background-review fork of the live session
-        if self._needs_provider_context or _blocked_for_platform(agent, origin):
+        if self._needs_provider_context or _blocked_for_platform(agent, origin) or _is_local_single_gpu_route(agent):
             return True
         if (
             compressor.awaiting_real_usage_after_compression
