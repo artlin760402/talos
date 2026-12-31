@@ -90,6 +90,22 @@ def resume_after_compaction(agent: Any, state: Any, result: dict[str, Any]) -> b
 
 def resume_deferred_preflight(agent: Any, state: Any, verdict: Any) -> Any:
     """The preflight *verdict*, turned into ``continue`` when the turn it ended may go on."""
-    if verdict.action == "return" and resume_after_compaction(agent, state, verdict.result):
+    if verdict.action == "defer_unsent":
+        if resume_after_compaction(agent, state, {"compression_deferred_reason": "lock"}):
+            verdict.action = "continue"
+            return verdict
+
+        # No retry left. Only now hand back the corrections the model never saw.
+        from agent.conversation_loop import _compression_deferred_result
+        from agent.interrupt_control import take_back_undispatched_steers
+        from agent.turn_finalizer import _settle_leftover_steer
+
+        _take_back_iteration(agent, state)
+        take_back_undispatched_steers(agent, state.messages)
+        agent._persist_session(state.messages, state.conversation_history)
+        verdict.action = "return"
+        verdict.result = _compression_deferred_result(agent, state.messages, state.api_call_count)
+        _settle_leftover_steer(agent, verdict.result)
+    elif verdict.action == "return" and resume_after_compaction(agent, state, verdict.result):
         verdict.action, verdict.result = "continue", None
     return verdict

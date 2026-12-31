@@ -885,7 +885,8 @@ class PreflightGateVerdict:
     history compacted — the call/budget was refunded, re-enter the turn loop and
     re-measure), ``"break"`` (turn ends: compression timeout or non-actionable compaction
     handoff — ``final_response``/``failed``/``_turn_exit_reason`` set) or ``"return"``
-    (``result`` is the turn's result dict). The other fields are the loop locals the gate
+    (``result`` is the turn's result dict). ``defer_unsent`` asks the loop to wait out a busy
+    lock before returning the undispatched turn. The other fields are the loop locals the gate
     rebinds; ``_last_preflight_pressure`` is re-armed only by a compression pass."""
 
     action: str
@@ -903,6 +904,14 @@ class PreflightGateVerdict:
     _provider_overflow_recovery_pending: Any
     _last_preflight_pressure: Any
     result: Optional[dict[str, Any]] = None
+
+
+def _refund_skipped_compression(v: PreflightGateVerdict, moa_prepared_request: Any) -> None:
+    """No summary committed: refund the attempt and leave the progress blocker unarmed."""
+    v.compression_attempts -= 1
+    v._last_preflight_pressure = None
+    if v.pending_moa_prepared_request is moa_prepared_request:
+        v.pending_moa_prepared_request = None
 
 
 def _compaction_committed(agent: Any, result_messages: Any, input_messages: Any) -> bool:
@@ -1096,7 +1105,7 @@ def run_preflight_compression(
     call/budget in every branch (skip, re-run, timeout) so ``api_call_count`` never
     over-reports; a lock/transient skip, or a proactive pass that timed out on a request
     that fits the window (sent uncompressed), refunds the attempt and leaves the progress
-    blocker unarmed. A forced provider-overflow preflight that any gate blocks fails
+    blocker unarmed. A lock skip above a known window defers to the other pass. A forced provider-overflow preflight that any gate blocks fails
     closed while still over the window (llama.cpp may silently truncate). ``turn_compaction_guard`` may pause the elective
     pass for the rest of the turn (#163542); a provider-proven overflow pass never consults it."""
     from agent.compaction._feasibility import ensure_compression_feasibility_checked
@@ -1106,12 +1115,12 @@ def run_preflight_compression(
     from agent.compaction.modes.prepared import defer_for_running_prepared
     from agent.turn_interrupt_exit import is_interrupt_requested
     from agent.compaction.conversation_compression import PRE_API_COMPRESSION_STATUS_TEMPLATE
-    from agent.compaction.persistence.locks import context_compression_timed_out
+    from agent.compaction.persistence.locks import context_compression_timed_out, request_exceeds_model_window
     from agent.compaction.transcript_anchors import conversation_history_after_compression
     from agent.compaction.route_plan import route_plan_for_agent
     from agent.conversation_loop import (
         _COMPRESSION_TIMEOUT_FINAL_RESPONSE, _HANDOFF_SKIP_FINAL_RESPONSE,
-        _compression_deferred_result, _maybe_grow_local_window, _provider_overflow_exhausted_result,
+        _maybe_grow_local_window, _provider_overflow_exhausted_result,
         _should_skip_model_call_for_reference_handoff,
     )
 
@@ -1237,12 +1246,7 @@ def run_preflight_compression(
                 return _done("break")
             _noop_signal = _pass_noop_signal(agent, unchanged=v.messages is _pre_api_input)
             if _send_uncompressed or _noop_signal:
-                # No summary committed (timed out on a fitting request, lock held, cooldown):
-                # refund the attempt and leave the progress blocker unarmed.
-                v.compression_attempts -= 1
-                v._last_preflight_pressure = None
-                if v.pending_moa_prepared_request is moa_prepared_request:
-                    v.pending_moa_prepared_request = None
+                _refund_skipped_compression(v, moa_prepared_request)
             else:
                 _reset_retry_state_after_compaction(agent)
                 turn_compaction_guard.note_compaction(
@@ -1274,6 +1278,13 @@ def run_preflight_compression(
                 return _done("continue")
         finally:
             reattach_undispatched_steer_rows(v.messages, _detached_steers)
+        if (
+            not provider_overflow_preflight and _noop_signal == "lock"
+            and request_exceeds_model_window(agent, request_pressure_tokens) is True
+        ):
+            # The turn loop can wait out the holder. Until then the staged
+            # corrections and the provisional iteration still belong to it.
+            return _done("defer_unsent")
     elif (
         _verdict is not None and _engine_reading is not None and not provider_overflow_preflight
         and _facts.cooldown and _verdict.reason == _facts.cooldown
