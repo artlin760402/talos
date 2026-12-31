@@ -235,6 +235,44 @@ _gpu_query_cache: tuple[float, dict | None] | None = None
 _GPU_QUERY_TTL_S = 4.0
 
 
+def _visible_gpu_filter() -> tuple[set[int], set[str]] | None:
+    """Devices the managed engine can actually use, from ``CUDA_VISIBLE_DEVICES``.
+
+    The server child inherits that variable untouched (see ``server_child_env``), so
+    nvidia-smi rows for hidden cards must not budget memory the engine cannot allocate.
+    Returns ``(indices, uuids)`` of the exposed devices, or ``None`` for "all"
+    (unset, or the ``all`` alias). An explicitly empty value exposes no card:
+    an empty pair, which drops every row and restores the RAM-backed path.
+    Enumeration stops at the first token that is neither a non-negative index
+    nor a ``GPU-`` UUID, mirroring CUDA visibility parsing.
+    """
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return None
+    if not raw.strip():
+        return set(), set()
+    # ``all``/``none`` are local aliases, not values NVIDIA accepts. Keep them
+    # as whole-value spellings for compatibility with existing configs: ``all``
+    # means unset (every device) and ``none`` means no devices, preserving
+    # the RAM-backed fallback established for ``none``. They are not
+    # recognised as list tokens below.
+    if raw.strip().lower() == "all":
+        return None
+    if raw.strip().lower() == "none":
+        return set(), set()
+    indices: set[int] = set()
+    uuids: set[str] = set()
+    for token in raw.split(","):
+        token = token.strip()
+        if token.isdigit():
+            indices.add(int(token))
+        elif token.startswith("GPU-"):
+            uuids.add(token)
+        else:
+            break
+    return indices, uuids
+
+
 def _cached_nvidia_gpu_query(ttl_s: float = _GPU_QUERY_TTL_S) -> dict | None:
     """One nvidia-smi read shared by the budget probe and the hardware endpoint.
 
@@ -255,24 +293,66 @@ def _cached_nvidia_gpu_query(ttl_s: float = _GPU_QUERY_TTL_S) -> dict | None:
     from hermes_cli._subprocess_compat import windows_hide_flags
     with suppress(OSError, ValueError, subprocess.TimeoutExpired):
         out = subprocess.run(
-            [exe, "--query-gpu=memory.total,memory.free,name,pci.device_id,memory.used,utilization.gpu",
+            [exe, "--query-gpu=memory.total,memory.free,name,pci.device_id,memory.used,utilization.gpu,index,uuid",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
             creationflags=windows_hide_flags(), check=False)
         if out.returncode != 0 or not out.stdout.strip():
             _gpu_query_cache = (now, None)
             return None
-        total_mib, free_mib, name, raw_id, used_mib, util = next(
-            csv.reader(out.stdout.strip().splitlines(), skipinitialspace=True))
+        # Multi-GPU hosts: nvidia-smi lists every card and llama.cpp splits layers across all
+        # of them, so the budget must see the SUMMED memory — reading only the first row hides
+        # the other cards and forces needless spills. Name/pci/util stay on the primary row:
+        # they are display and identification fields. Each memory column accumulates behind its
+        # own suppress so one N/A field cannot lose the others; ``used`` sums the same way (a
+        # card reporting N/A used contributes 0 — cosmetic, used is display-only). The free sum
+        # assumes llama.cpp's default split (proportional to each card's TOTAL memory): a small
+        # card with little free can still be the binding constraint — an accepted approximation
+        # until --tensor-split is derived from per-card free memory. Rows for cards hidden
+        # from the engine (CUDA_VISIBLE_DEVICES) never budget: the server cannot allocate
+        # them, so summing them would grant memory that does not exist for the launch.
+        visible = _visible_gpu_filter()
+        total_mib = free_mib = used_mib = 0
+        saw_memory = False
+        name = raw_id = util = ""
+        rows = 0
+        for row in csv.reader(out.stdout.strip().splitlines(), skipinitialspace=True):
+            if len(row) < 8:
+                continue
+            if visible is not None:
+                indices, uuids = visible
+                try:
+                    idx = int(row[6])
+                except ValueError:
+                    idx = -1
+                if idx not in indices and row[7].strip() not in uuids:
+                    continue
+            rows += 1
+            if rows == 1:
+                name, raw_id, util = row[2], row[3], row[5]
+            with suppress(ValueError):  # N/A fields must not lose the other cards' memory data.
+                total_mib += int(row[0])
+                saw_memory = True
+            with suppress(ValueError):
+                free_mib += int(row[1])
+            with suppress(ValueError):
+                used_mib += int(row[4])
+        # No rows, or rows that printed N/A for capacity (vGPU, MIG without an instance, WSL1):
+        # the card is UNKNOWN, not zero-capacity. Synthesizing total_bytes=0 would outrank the
+        # RAM-backed budget and force a spilled floor launch on exactly the hosts this parser
+        # should accommodate; None restores the RAM-backed path.
+        if rows == 0 or not saw_memory:
+            _gpu_query_cache = (now, None)
+            return None
         pci_id = None
         with suppress(ValueError):  # N/A or unsupported identity must not lose memory data.
             pci_id = int(raw_id, 16)
         data = {
             "gpu_name": name.strip(),
-            "total_bytes": int(total_mib) << 20,
-            "free_bytes": int(free_mib) << 20,
-            "used_bytes": int(used_mib) << 20,
-            "gpu_util_percent": int(util),
+            "total_bytes": total_mib << 20,
+            "free_bytes": free_mib << 20,
+            "used_bytes": used_mib << 20,
+            "gpu_util_percent": int(util) if util.isdigit() else 0,
             "gpu_pci_id": pci_id,
         }
         _gpu_query_cache = (now, data)
