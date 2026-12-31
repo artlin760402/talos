@@ -90,7 +90,7 @@ import { SettingsProfileScope, useSettingsOwner, useSettingsRequestScope } from 
 import { QuickEntrySettings } from './quick-entry-settings'
 import { backendImageField, useRareFields } from './rare-fields'
 import { RareFieldsNote } from './rare-fields-note'
-import { ReadAloudVolumeSetting } from './read-aloud-volume-setting'
+import { ReadAloudSettings } from './read-aloud-settings'
 import { SettingsCard, SettingsOverview } from './settings-card'
 import { NATIVE_CONTROL_OFFERED, SETTING_IDS, settingElementId } from './settings-manifest'
 import { useSettingsEditsActiveAgent } from './settings-owner-request'
@@ -1176,7 +1176,7 @@ function ConfigSettingsInner({
           <AttachmentSizeSetting />
         </SettingsCard>
       ) : null}
-      <ReadAloudVolumeSetting activeSectionId={activeSectionId} subpage={subpage} />
+      <ReadAloudSettings activeSectionId={activeSectionId} subpage={subpage} />
       {/* Shared metrics are two coupled opt-ins with a consent side effect, so they
           go through their own RPC rather than the generic field autosave. */}
       {showSharedMetrics ? <SharedMetricsSettings /> : null}
