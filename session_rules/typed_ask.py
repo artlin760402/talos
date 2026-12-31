@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from session_rules.mixed_batches import without_background_results
 from session_rules.turns import TYPED_ASK, _IMAGE_PART_TYPES, _display_metadata_str, flatten_message_text
 
 # The placeholder turns._image_marker writes in place of each image in a flattened row.
@@ -22,7 +23,8 @@ def typed_ask_view(message: Any) -> dict[str, Any] | None:
     if ask is None or message.get("role") != "user":
         return None
 
-    content = message.get("content")
+    # The stamp holds what the turn ran, so a background result that shared it is in both.
+    ask, content = (without_background_results(text, message) for text in (ask, message.get("content")))
     if isinstance(content, str):
         shown = _lines_through_ask(content, ask)
     elif isinstance(content, list):

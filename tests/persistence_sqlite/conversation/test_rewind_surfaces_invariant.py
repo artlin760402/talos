@@ -118,3 +118,30 @@ def test_undo_after_an_unanswered_turn_rewinds_the_merged_turn_in_every_call(hol
     assert [c for _i, _r, c, a in _active_rows(holder, sid) if a] == ["q1", "a1"]
     assert _rewind_via(call, holder, sid, 1) is not None
     assert [c for _i, _r, c, a in _active_rows(holder, sid) if a] == []
+
+
+@pytest.mark.parametrize("call", CALLS)
+def test_undoing_a_mixed_message_keeps_its_background_result_for_the_model(holder, call):
+    """The terminal's /undo and edit hand back only the person's words, so the rewind keeps the result; /retry
+    sends the whole text again and keeps nothing."""
+    from session_rules.mixed_batches import INTERNAL_NOTIFICATION_FOOTER, joined_batch
+
+    result = f"[Internal notification, not user input]\nBuild finished\n\n{INTERNAL_NOTIFICATION_FOOTER}"
+    mixed = f"[User message]\nwhy is it slow?\n\n{result}"
+    sid = f"mixed-{call}"
+    _seed(holder, sid, turns=1)
+    append_message(holder, sid, "user", mixed, display_metadata={"mixed_batch": joined_batch(mixed, ["why is it slow?"])})
+    append_message(holder, sid, "assistant", "reply")
+
+    outcome = _rewind_via(call, holder, sid, 1)
+    assert outcome.live_view["display_content"] == "why is it slow?"
+    stored = get_messages_as_conversation(holder, sid, include_row_ids=True)
+    assert [m["content"] for m in stored] == ["q1", "a1", result]
+    assert (outcome.prefix[-1]["content"], outcome.prefix[-1]["_row_id"]) == (result, stored[-1]["_row_id"])
+
+    # The kept row is no turn of its own: the resent words are what the next undo takes back.
+    append_message(holder, sid, "user", "why is it slow?")
+    assert rewind_user_turn(holder, sid, -1).rewound_count == 1
+    append_message(holder, sid, "user", mixed)
+    assert rewind_user_turn(holder, sid, -1, require_retryable=True).live_text == mixed
+    assert [m["content"] for m in get_messages_as_conversation(holder, sid)] == ["q1", "a1", result]
