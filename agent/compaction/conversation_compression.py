@@ -1481,6 +1481,44 @@ def _route_codex_compaction(
             commit_fence.finish_commit()
 
 
+def _maybe_route_delegated_compaction(
+    agent: Any, messages: list, system_message: str, *, checkpoint_required: bool,
+    commit_fence: Any, attempt: Any, approx_tokens: Optional[int], task_id: str, force: bool,
+    route_codex: Any,
+) -> Optional[tuple[list, str]]:
+    """Handle compaction for any registered delegated runtime; return None to continue Hermes compaction."""
+    from agent.delegated_runtime import delegated_runtime_for_agent
+
+    spec = delegated_runtime_for_agent(agent)
+    if spec is None:
+        return None
+    if checkpoint_required and spec.refuses_checkpoint_required:
+        blocked = _checkpoint_blocked(
+            f"{spec.api_mode} owns the authoritative thread and does not expose a truthful pre-compaction transcript boundary"
+        )
+        _emit_bypassed_attempt_telemetry(
+            agent, attempt.started_at, commit_status="aborted", failure_class=f"exception:{type(blocked).__name__}",
+            approx_tokens=approx_tokens, route=spec.api_mode, attempt_seed=attempt.seed,
+        )
+        raise blocked
+    if spec.api_mode == "codex_app_server":
+        return route_codex(
+            agent, messages, system_message, commit_fence=commit_fence, attempt=attempt, approx_tokens=approx_tokens,
+            task_id=task_id, force=force,
+        )
+    if not spec.supports_hermes_compaction:
+        logger.info(
+            "Skipping Hermes context compression for delegated runtime %s (owns_authoritative_thread=%s)",
+            spec.api_mode, spec.owns_authoritative_thread,
+        )
+        _emit_bypassed_attempt_telemetry(
+            agent, attempt.started_at, commit_status="skipped", failure_class="delegated_runtime_unsupported",
+            approx_tokens=approx_tokens, route=spec.api_mode, attempt_seed=attempt.seed,
+        )
+        return messages, _existing_system_prompt(agent, system_message)
+    return None
+
+
 def _refresh_main_credential(agent: Any) -> None:
     """Re-resolve a rotating Anthropic OAuth token, then hand the compressor the agent's live key (#138469)."""
     if agent.api_mode == "anthropic_messages":
@@ -1558,24 +1596,15 @@ def compress_context(
         approx_tokens=approx_tokens, overflow_reason=overflow_reason,
     )
 
-    # Codex owns the real thread; route compaction to its own compact (config
-    # compression.codex_app_server_auto). Memory handoff is Hermes-only: no native
-    # summary prompt to inject into. `is True`: MagicMock attributes are truthy.
-    checkpoint_required = agent.compression_checkpoint_required is True
-    if agent.api_mode == "codex_app_server":
-        if checkpoint_required:
-            blocked = _checkpoint_blocked(
-                "codex_app_server owns the authoritative thread and does not expose a truthful pre-compaction transcript boundary"
-            )
-            _emit_bypassed_attempt_telemetry(
-                agent, attempt.started_at, commit_status="aborted", failure_class=f"exception:{type(blocked).__name__}",
-                approx_tokens=approx_tokens, route="codex_app_server", attempt_seed=attempt.seed,
-            )
-            raise blocked
-        return _route_codex_compaction(
-            agent, messages, system_message, commit_fence=commit_fence, attempt=attempt, approx_tokens=approx_tokens,
-            task_id=task_id, force=force,
-        )
+    # Delegated runtimes may own the authoritative thread and/or decline Hermes compaction.
+    # `is True`: MagicMock attributes are truthy.
+    checkpoint_required = getattr(agent, "compression_checkpoint_required", False) is True
+    delegated_outcome = _maybe_route_delegated_compaction(
+        agent, messages, system_message, checkpoint_required=checkpoint_required, commit_fence=commit_fence,
+        attempt=attempt, approx_tokens=approx_tokens, task_id=task_id, force=force, route_codex=_route_codex_compaction,
+    )
+    if delegated_outcome is not None:
+        return delegated_outcome
 
     # All automatic entrypoints honor compressor cooldown/breaker state; hygiene's
     # fresh AIAgent loads the persisted streak via bind_session_state() first.
