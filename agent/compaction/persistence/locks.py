@@ -988,11 +988,12 @@ def _stall_source_fingerprint(agent: Any, messages: Any, approx_tokens: Optional
 
 def _record_stall_interrupted_backoff(
     agent: Any, *, commit_fence: Optional[CompressionCommitFence], started_at: float, messages: Any,
-    approx_tokens: Optional[int],
+    approx_tokens: Optional[int], attempt_generation: Optional[int] = None,
 ) -> bool:
     """Persist a stall-interrupted cooldown after snapshot restore.
-    Must run *after* ``_restore_compressor_attempt_state`` so rollback cannot wipe the new row. Returns True
-    when the backoff was recorded."""
+    Must run *after* ``_restore_compressor_attempt_state`` so rollback cannot wipe the new row. One stall adds one
+    strike: when the host already recorded *attempt_generation*'s timeout (and the rollback replayed it), no second
+    strike is added. Returns True when the stall's backoff is on record (here or by the host)."""
     if not compression_attempt_stalled(commit_fence=commit_fence, started_at=started_at):
         return False
     compressor = agent.context_compressor
@@ -1000,13 +1001,19 @@ def _record_stall_interrupted_backoff(
     # every turn.
     if not isinstance(compressor, _TimeoutRecorder):
         return False
-    record = compressor.record_timeout_failure
+    from agent.compaction.attempt import _record_worker_stall_failure
     error = f"{STALL_INTERRUPTED_FAILURE_CLASS}:{_stall_source_fingerprint(agent, messages, approx_tokens)}"
     try:
-        record(error, failure_kind="stall_interrupted")
+        recorded = _record_worker_stall_failure(compressor, error, "stall_interrupted", attempt_generation)
     except Exception:
         logger.debug("stall-interrupted compression cooldown persist failed", exc_info=True)
         return False
+    if not recorded:
+        logger.info(
+            "Stall-interrupted compression backoff already recorded by the host (session=%s, generation=%s)",
+            agent.session_id or "none", attempt_generation,
+        )
+        return True
     logger.info(
         "Recorded stall-interrupted compression backoff (session=%s, %s)", agent.session_id or "none",
         error,
@@ -1494,7 +1501,7 @@ def run_compress_context_with_progress_timeout(
         # idle-stall path intentionally skips the join: its worker is by definition silent/hung, the
         # stall-fallback retry below needs a prompt host return (pinned by the #76354 S3 latency contract),
         # and the fence poison + attempt-generation supersession already protect state against its late
-        # unwind.
+        # unwind (the host's timeout record below survives that unwind's rollback: see attempt.py).
         if total_exhausted:
             # A total-ceiling candidate may be unwinding a healthy provider call; keep its
             # lease until it exits so no other attempt overlaps the unchanged source.

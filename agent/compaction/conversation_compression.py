@@ -1372,7 +1372,7 @@ def _run_summary_phase(
         # while the lease is still held so the next turn cannot race it.
         _stall_backoff = _record_stall_interrupted_backoff(
             agent, commit_fence=commit_fence, started_at=attempt.started_at, messages=messages,
-            approx_tokens=approx_tokens,
+            approx_tokens=approx_tokens, attempt_generation=attempt.generation,
         )
         _stop_heartbeat("context compression cancelled")
         lease.release()
@@ -1704,7 +1704,7 @@ def compress_context(
                 agent._last_compaction_in_place = False
                 _stall_backoff = _record_stall_interrupted_backoff(
                     agent, commit_fence=commit_fence, started_at=attempt.started_at, messages=messages,
-                    approx_tokens=approx_tokens,
+                    approx_tokens=approx_tokens, attempt_generation=attempt.generation,
                 )
                 _existing_sp = _existing_system_prompt(agent, system_message)
                 _emit_aborted_attempt_telemetry(
