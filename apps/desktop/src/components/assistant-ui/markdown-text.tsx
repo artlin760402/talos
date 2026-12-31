@@ -69,6 +69,7 @@ import { cn } from '@/lib/utils'
 import { useForcedTextDirection } from '@/store/text-direction'
 
 import { ArtifactCard } from './artifact-card'
+import { BoardTranscriptFallback } from './board-transcript-fallback'
 import { CachedPluginBlock } from './cached-plugin-block'
 import { SessionRefLink } from './directive-text'
 import { detectEmbed, extractAlert, MarkdownAlert, RichCodeBlock, UrlEmbed } from './embeds'
@@ -720,6 +721,10 @@ function MarkdownParagraph({
             return <Skeleton aria-hidden className="h-10 w-full max-w-sm" data-directive-pending="" key={index} />
           }
 
+          if (segment.kind === 'board-fallback') {
+            return <BoardTranscriptFallback id={segment.id} key={index} streaming={streaming} />
+          }
+
           return (
             <p className={paragraphClass} key={index} {...props}>
               {segment.text.trim()}
@@ -970,7 +975,11 @@ function MarkdownTextSurface({
         // plaintext rule in styles.css.
         li: function ListItem({ children, className, ...props }: ComponentProps<'li'>) {
           return (
-            <li className={cn('leading-(--dt-line-height)', className)} dir={boxDir === 'auto' ? undefined : boxDir} {...props}>
+            <li
+              className={cn('leading-(--dt-line-height)', className)}
+              dir={boxDir === 'auto' ? undefined : boxDir}
+              {...props}
+            >
               {decorateText ? decorateText(children) : children}
             </li>
           )
