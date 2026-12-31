@@ -1624,6 +1624,7 @@ _NATIVE_STT_LABELS = {
     "elevenlabs": "ElevenLabs Scribe",
     "deepinfra": "DeepInfra",
     "gemini": "Google Gemini",
+    "mittwald": "mittwald AI Hosting",
 }
 
 
