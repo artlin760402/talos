@@ -40,7 +40,7 @@ fn backend_listening(url: &str) -> bool {
         return false;
     };
     let host = parsed.host_str().unwrap_or("127.0.0.1");
-    let port = parsed.port_or_known_port().unwrap_or(9119);
+    let port = parsed.port_or_known_default().unwrap_or(9119);
     TcpStream::connect_timeout(
         &format!("{host}:{port}")
             .parse()
