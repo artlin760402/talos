@@ -164,6 +164,17 @@ def generic_failure_notice(job_name: str, job_id: str, cleaned_error: str) -> st
     )
 
 
+def missed_rerun_notice(job_name: str, job_id: str, error: str) -> str:
+    """A one-shot whose automatic re-run came due while Hermes was off: it is gone, so no retry advice."""
+    cause = (_provider_failure_cause(classify_cron_failure_reason(error))
+             or " ".join(error.split())[:180].rstrip(".") or "unknown error")
+    return (
+        f"⚠️ Cron '{job_name}' failed: {cause}. Its automatic re-run came due while Hermes was off "
+        f"or asleep, so it will not run again; create it again if you still need it. "
+        f"Run log: `hermes cron runs {job_id}`."
+    )
+
+
 def delivery_failed_notice(job_name: str, job_id: str, reason: str, *, uncertain: bool = False) -> str:
     """The run finished, but its result did not reach the target (the run itself did not fail).
     ``uncertain``: the sender died mid-send, so the result may have arrived after all."""

@@ -1,6 +1,6 @@
 """Cowork-inspired bounded automatic re-runs for cron fires that never reached the model.
 
-Contract (cron/unreachable_retry.py): a recurring job whose run fails with a transient
+Contract (cron/unreachable_retry.py): a job whose run fails with a transient
 network/DNS error before ANY model call gets its ``next_run_at`` pulled earlier along a
 bounded ladder (5/15/30 min); a run that reaches the model resets the ladder, and the
 ladder never fires past its last rung.
@@ -108,9 +108,8 @@ def test_will_retry_mirrors_plan_retry_yield(tmp_cron_home):
     assert ur.will_retry(get_job(last["id"])) is False, "final finite repeat completes the job"
 
 
-def test_reaching_the_model_resets_ladder_and_oneshots_never_retry(tmp_cron_home):
-    """Any run that reached the model clears retry state; one-shots (pre-claimed
-    dispatch, at-most-times #38758) never enter the ladder."""
+def test_reaching_the_model_resets_ladder(tmp_cron_home):
+    """Any run that reached the model clears retry state."""
     job = create_job("hourly sync", "every 12h")
     job_id = job["id"]
     assert mark_job_run(job_id, False, "ConnectError: dns", model_unreachable=True)
@@ -123,11 +122,117 @@ def test_reaching_the_model_resets_ladder_and_oneshots_never_retry(tmp_cron_home
     now = datetime.now(UTC)
     assert datetime.fromisoformat(j["next_run_at"]) - now > timedelta(hours=11)
 
-    # One-shot: flag is ignored, no retry state, no resurrection.
-    once = create_job("one shot", _iso(datetime.now(UTC) + timedelta(minutes=1)))
-    assert mark_job_run(once["id"], False, "ConnectError: dns", model_unreachable=True)
-    remaining = get_job(once["id"])
-    assert remaining is None or remaining.get(ur.STATE_KEY) is None
+
+def test_oneshot_that_never_reached_the_model_reruns_then_retires(tmp_cron_home, monkeypatch):
+    """A one-shot due while the host is offline is not spent: each rung is due, re-claims the
+    dispatch (at-most-times #38758 holds: completed never exceeds times), the failure notice is
+    held, and once the ladder is exhausted the job retires as before."""
+    from cron.jobs import claim_dispatch
+
+    once = create_job("remind me", _iso(datetime.now(UTC) + timedelta(seconds=30)))
+    jid = once["id"]
+    for i, delay in enumerate(ur.RETRY_DELAYS_SECONDS):
+        assert claim_dispatch(jid)
+        assert get_job(jid)["repeat"]["completed"] == 1
+        assert ur.will_retry(get_job(jid)) is True, "failure notice is held while a rung is pending"
+        assert mark_job_run(jid, False, "ConnectError: refused", model_unreachable=True)
+        j = get_job(jid)
+        assert j["state"] == "scheduled" and j["enabled"] and j["repeat"]["completed"] == 0
+        retry_at = datetime.fromisoformat(j["next_run_at"])
+        assert j[ur.STATE_KEY]["attempt"] == i + 1
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda t=retry_at: t + timedelta(seconds=1))
+        assert jid in {due["id"] for due in get_due_jobs()}, f"rung {i + 1} must be due"
+        monkeypatch.undo()
+        monkeypatch.setenv("HERMES_HOME", str(tmp_cron_home))
+
+    assert claim_dispatch(jid)
+    assert ur.will_retry(get_job(jid)) is False, "exhausted ladder: the failure alerts"
+    assert mark_job_run(jid, False, "ConnectError: refused", model_unreachable=True)
+    j = get_job(jid)
+    assert j["state"] == "completed" and j.get(ur.STATE_KEY) is None
+
+    # A one-shot that reached the model is spent at once, exactly as before.
+    other = create_job("one shot", _iso(datetime.now(UTC) + timedelta(seconds=30)))
+    assert claim_dispatch(other["id"])
+    assert mark_job_run(other["id"], False, "agent error")
+    assert get_job(other["id"])["state"] == "completed"
+
+
+def test_parked_oneshot_rerun_survives_pause_and_resets_on_edit(tmp_cron_home, monkeypatch):
+    """Resume keeps the parked re-run (the original time is already spent), making one that passed
+    during the pause due at once; a new time starts a fresh ladder instead of an exhausted one."""
+    from cron.jobs import claim_dispatch, claim_job_for_fire, pause_job, resume_job, update_job
+
+    clock = [datetime.now(UTC)]
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: clock[0])
+    monkeypatch.setattr(ur, "_hermes_now", lambda: clock[0])
+    jid = create_job("remind me", _iso(clock[0] + timedelta(seconds=30)))["id"]
+
+    def fail_offline():
+        assert claim_dispatch(jid)
+        assert mark_job_run(jid, False, "ConnectError: refused", model_unreachable=True)
+        return get_job(jid)
+
+    parked = fail_offline()["next_run_at"]
+    for paused_for in (timedelta(seconds=10), timedelta(minutes=4)):  # inside, then past, the grace
+        pause_job(jid)
+        clock[0] += paused_for
+        assert resume_job(jid)["next_run_at"] == parked, "the back-off is neither skipped nor lost"
+
+    assert claim_job_for_fire(jid, manual=True)  # Run Now, still offline: the waiting re-run stays
+    assert mark_job_run(jid, False, "ConnectError: refused")
+    assert get_job(jid)["next_run_at"] == parked
+
+    pause_job(jid)
+    clock[0] += timedelta(hours=1)
+    resume_job(jid)
+    pause_job(jid)  # a second pause before the next tick must not strand it either
+    clock[0] += timedelta(hours=1)
+    assert resume_job(jid)[ur.STATE_KEY]["attempt"] == 1
+    assert jid in {due["id"] for due in get_due_jobs()}
+
+    fail_offline()
+    assert fail_offline()[ur.STATE_KEY]["attempt"] == len(ur.RETRY_DELAYS_SECONDS)
+    update_job(jid, {"schedule": _iso(clock[0] + timedelta(days=1))})
+    assert fail_offline()[ur.STATE_KEY]["attempt"] == 1, "the new time gets its own re-runs"
+
+
+def test_missed_parked_rerun_sends_the_held_failure_notice_once(tmp_cron_home, monkeypatch):
+    """Hermes off until the parked re-run is past the one-shot grace: the job is retired as missed and
+    the held notice goes out once on the failure lane. An acknowledged incident and a one-shot that
+    never ran stay quiet."""
+    from cron import incidents
+    from cron.jobs import claim_dispatch
+
+    clock = [datetime.now(UTC)]
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: clock[0])
+    monkeypatch.setattr(ur, "_hermes_now", lambda: clock[0])
+    sent = []
+    monkeypatch.setattr(sched, "_deliver_result", lambda job, text, **kw: sent.append(
+        (job["name"], sched._delivery_lane_value(job, for_failure=kw["for_failure"]), text)))
+
+    error = "ConnectError: refused"
+    ids = {}
+    for name in ("remind me", "acked", "never ran"):
+        job = create_job(name, _iso(clock[0] + timedelta(seconds=30)), name=name,
+                         deliver="telegram:1", failure_deliver="telegram:2")
+        ids[name] = job["id"]
+        if name != "never ran":
+            assert claim_dispatch(job["id"])
+            incident_id, _ = incidents.upsert_incident(job["id"], error)  # as the held run books it
+            assert mark_job_run(job["id"], False, error, model_unreachable=True)
+            if name == "acked":
+                assert incidents.ack_incident(incident_id)
+
+    clock[0] += timedelta(hours=1)
+    for _ in range(2):
+        assert get_due_jobs() == []
+        sched.drain_delivery_queue(None, None)
+    assert load_jobs() == []
+    assert [(name, lane) for name, lane, _ in sent] == [("remind me", "telegram:2")]
+    assert "will not run again" in sent[0][2]
+    booked = [i for i in incidents.list_incidents() if i["job_id"] == ids["remind me"]]
+    assert [i["state"] for i in booked] == ["alerted"] and ids["remind me"] in booked[0]["output_file"]
 
 
 @pytest.mark.parametrize("rung_tail", ["finish", "crash", "worker", "ownership_lost"])

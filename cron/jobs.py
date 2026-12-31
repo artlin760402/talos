@@ -2132,8 +2132,10 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
         # next_run_at now follows the new schedule; a stale quota_hold_until would only shield
         # the record from the stale-error re-arm while no longer describing where it is
         # parked. The next fire re-parks (with a fresh notice) if the window is still closed.
-        from cron.quota_hold import clear_state as _clear_quota_hold
-        _clear_quota_hold(updated)
+        # The new occurrence likewise gets a fresh unreachable-model re-run ladder.
+        from cron import quota_hold, unreachable_retry
+        quota_hold.clear_state(updated)
+        unreachable_retry.clear_state(updated)
     elif "timezone" in updates and updated.get("state") != "paused":
         # The instant on file was computed in the OLD zone; leaving it would make the new
         # zone fire it at the wrong wall clock (or skip it). Only overwrite when the new
@@ -2145,6 +2147,9 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
         # An explicit schedule/lifecycle rewrite supersedes any occurrence the dispatcher
         # left unclaimed — pause/resume/edit must not resurrect a slot from before the edit.
         updated.pop("pending_slot", None)
+    if "next_run_at" in updates:
+        from cron.unreachable_retry import clear_if_moved
+        clear_if_moved(updated)
     _fill_missing_next_run(updated)
     if shown_next_run and updated.get("next_run_at") != shown_next_run and effective_job_state(updated) != "paused":
         updated["next_run_at"] = shown_next_run
@@ -2197,12 +2202,17 @@ def plan_resume(job: dict[str, Any]) -> dict[str, Any]:
     A recurring job paused across one of its slots must not lose that slot silently: the stored
     ``next_run_at`` (already past) survives resume as the due instant, and the ordinary late /
     catch-up / ``cron.catch_up_missed`` policy in the due scan decides what happens to it — one
-    fire or a logged skip, never a silent re-anchor past it (#113603). One-shots and future
-    instants recompute from now as before.
+    fire or a logged skip, never a silent re-anchor past it (#113603). A one-shot waiting for an
+    unreachable-model re-run keeps that instant; other one-shots and future instants recompute.
     """
+    from cron.unreachable_retry import resumed_oneshot_rung
+
     schedule, next_run_at = job["schedule"], job.get("next_run_at")
     skip_missed = bool(job.get(SKIP_MISSED_ON_RESUME))
-    if skip_missed or schedule.get("kind") not in {"cron", "interval"} or not _already_due(next_run_at):
+    rung = {} if skip_missed else resumed_oneshot_rung(job)
+    if rung:
+        next_run_at = rung["next_run_at"]
+    elif skip_missed or schedule.get("kind") not in {"cron", "interval"} or not _already_due(next_run_at):
         next_run_at = compute_next_run(schedule, timezone=job.get("timezone"))
     if schedule.get("kind") == "once" and (
             next_run_at is None or (skip_missed and _already_due(next_run_at))):
@@ -2216,6 +2226,7 @@ def plan_resume(job: dict[str, Any]) -> dict[str, Any]:
         "paused_at": None,
         "paused_reason": None,
         "next_run_at": next_run_at,
+        **rung,
         **({SKIP_MISSED_ON_RESUME: None, SKIP_MISSED_RESUMED_AT: _hermes_now().isoformat()}
            if skip_missed else {}),
     }
@@ -2302,6 +2313,7 @@ def rearm_oneshot(job_id: str, run_at: Any) -> Optional[dict[str, Any]]:
     next_run_at = compute_next_run(parsed_schedule, timezone=job_ref.get("timezone"))
     if next_run_at is None:
         raise _oneshot_past_grace_error(parsed_schedule.get("run_at") or run_at)
+    from cron.unreachable_retry import clear_state
 
     def apply(jobs, _i, job):
         now = _hermes_now()
@@ -2318,6 +2330,7 @@ def rearm_oneshot(job_id: str, run_at: Any) -> Optional[dict[str, Any]]:
             repeat=repeat, run_claim=None, fire_claim=None)
         _activate_job_record(job)
         job["next_run_at"] = next_run_at
+        clear_state(job)
         save_jobs(jobs)
         return _normalize_job_record(job)
 
@@ -2533,8 +2546,8 @@ def mark_job_run(
     can't be taken, the job is missing, or ``expected_fire_owner`` no longer holds the fire claim.
 
     ``model_unreachable`` / ``storage_busy``: this failed run is proven pre-tool (the model was
-    never reached, or session storage stayed locked before any tool ran). Recurring jobs then
-    get a bounded automatic re-run — ``next_run_at`` is pulled earlier per the cause's ladder in
+    never reached, or session storage stayed locked before any tool ran). The job then
+    gets a bounded automatic re-run — ``next_run_at`` is pulled earlier per the cause's ladder in
     cron/unreachable_retry.py — instead of waiting a full period. ``ladder_rung``: this run IS
     one of those re-runs (``is_retry_run``); its occurrence already counted, so
     ``repeat.completed`` is not bumped again.
@@ -2563,15 +2576,22 @@ def mark_job_run(
         if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
             from cron.scheduler_authority import replayable_completions as live
             job["canonical_completions"] = [*live(job_id, job.get("canonical_completions")), execution_id]
+        from cron import quota_hold
+        from cron.unreachable_retry import clear_if_moved, clear_state, plan_oneshot_retry, plan_retry
+
+        flagged = not success and (model_unreachable or storage_busy)
+        cause = "storage_busy" if storage_busy else "model_unreachable"
+        oneshot_parked = flagged and not extra and plan_oneshot_retry(job, cause=cause)
         if extra:  # a manual run: repeat budget and pending occurrence untouched
             extra_fire.settle(job, now)
-        else:
+        elif not oneshot_parked:
             _advance_after_run(job, now, ladder_rung=ladder_rung)
-        from cron import quota_hold
-        from cron.unreachable_retry import clear_state, plan_retry
 
-        if not success and (model_unreachable or storage_busy) and not is_terminal_job(job):
-            plan_retry(job, cause="storage_busy" if storage_busy else "model_unreachable")
+        if flagged and not is_terminal_job(job):
+            if not oneshot_parked:
+                plan_retry(job, cause=cause)
+        elif extra and job.get("schedule", {}).get("kind") == "once":
+            clear_if_moved(job)  # the waiting re-run is still this reminder's pending occurrence
         else:
             # Any run past the transient gate (either outcome) resets the re-run ladder.
             clear_state(job)
