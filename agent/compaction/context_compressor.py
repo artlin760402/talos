@@ -259,6 +259,45 @@ _SMALL_CTX_WINDOW_LIMIT = 512_000
 _SMALL_CTX_THRESHOLD_PERCENT = 0.75
 
 
+def _pending_call_numbers(messages: list[dict[str, Any]], spared: range) -> dict[int, int]:
+    """Result row to one-based call number, only for a complete, unambiguous protected round.
+
+    Results can be stored in completion order and put back into call order *after* pruning.
+    Refer to the assistant's calls, whose order does not change, without copying raw IDs into text.
+    """
+    from session_rules.recovery import answered_call_indices
+
+    if len(spared) < 3:  # The assistant and at least two results.
+        return {}
+    assistant = messages[spared.start]
+    calls = assistant.get("tool_calls") or []
+    if len(calls) != len(spared) - 1:
+        return {}
+
+    by_id: dict[str, int] = {}
+    for number, call in enumerate(calls, 1):
+        for key in _turns.tool_call_id_variants(call):
+            if key in by_id:
+                return {}
+            by_id[key] = number
+    uids = _turns.ordered_tool_call_uids(calls, assistant.get(_turns.TOOL_CALL_UIDS))
+    numbers = {}
+    for i in range(spared.start + 1, spared.stop):
+        row = messages[i]
+        key = row.get("tool_call_id")
+        if not isinstance(key, str) or key not in by_id or _turns.is_projected_orphan(row):
+            return {}
+        # Providers that require exact IDs can drop an alias-only pair and shift later calls.
+        number = by_id[key]
+        call = calls[number - 1]
+        if _tc_get(call, "id") != key:
+            return {}
+        # Replay also checks tool names and occurrence UIDs. Disjoint aliases leave just one candidate.
+        matched, _ = answered_call_indices([row], 0, [call], [uids[number - 1]])
+        if not matched:
+            return {}
+        numbers[i] = number
+    return numbers if len(set(numbers.values())) == len(calls) else {}
 
 
 # Per-section summarizer instructions, keyed by "the transcript has a real user turn". Wording
@@ -1351,10 +1390,13 @@ class ContextCompressor(
         return min(boundary, len(result) - min_protect)
 
     @staticmethod
-    def _dedupe_tool_results(result: list[dict[str, Any]], calls: dict[int, tuple[str, str]]) -> int:
+    def _dedupe_tool_results(
+        result: list[dict[str, Any]], calls: dict[int, tuple[str, str]], spared: range,
+    ) -> int:
         """Pass 1: keep the newest copy of identical tool results, back-reference older ones."""
         pruned = 0
-        content_hashes: set = set()
+        newest: dict[str, int] = {}
+        call_numbers = None
         for i in range(len(result) - 1, -1, -1):
             msg = result[i]
             content = msg.get("content") or ""
@@ -1362,11 +1404,17 @@ class ContextCompressor(
             if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
                 continue
             h = hashlib.md5(content.encode("utf-8", errors="replace"), usedforsecurity=False).hexdigest()[:12]
-            if h in content_hashes:
-                result[i] = shortened_result(
-                    msg, "[Duplicate tool output — same content as a more recent call]", calls.get(i, ("unknown", ""))[0])
-                pruned += 1
-            content_hashes.add(h)
+            match = newest.setdefault(h, i)
+            if match == i:
+                continue
+            pointer = "[Duplicate tool output — same content as a more recent call]"
+            if i in spared:
+                if call_numbers is None:
+                    call_numbers = _pending_call_numbers(result, spared)
+                if match in call_numbers:
+                    pointer = f"[Duplicate tool output — same as call #{call_numbers[match]} in this round]"
+            result[i] = shortened_result(msg, pointer, calls.get(i, ("unknown", ""))[0])
+            pruned += 1
         return pruned
 
     @staticmethod
@@ -1419,7 +1467,7 @@ class ContextCompressor(
         # is not room the round can keep) — the #61932 single-200KB-read case, which must still give way.
         spared = self._spared_pending_tool_round(result)
         prune_boundary = min(prune_boundary, spared.start) if spared else prune_boundary
-        pruned = self._dedupe_tool_results(result, calls)
+        pruned = self._dedupe_tool_results(result, calls, spared)
         # Just-loaded / tail-referenced skills keep full skill_view bodies through the ordinary passes.
         # Without this, a skill loaded moments before a compaction can be demoted to metadata while the
         # model still believes its instructions are in context. See #32106.
