@@ -1034,6 +1034,10 @@ def _finish_compaction_boundary(
 
     # A warning, not progress: store it on _compression_warning so a late-bound status_callback can replay it.
     compressor = agent.context_compressor
+    if compression_made_progress and isinstance(compressor, CompressionTelemetryMixin):
+        if (compressor._active_compression_telemetry or {}).get("file_previews_archived"):
+            agent._emit_warning("The text of large @file attachments was saved during compression. The agent can use read_file "
+                                "on the saved text, or you can reattach the files with @file.")
     _cc = compressor.compression_count
     if _cc >= 2:
         _cc_msg = (
