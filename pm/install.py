@@ -348,6 +348,41 @@ def _restore_previous_entry(store: Store, entry, previous) -> None:
         _discard_entry(store, displaced.name)
 
 
+def _preserve_untracked_content(package, store, previous_entry, entry) -> list[str]:
+    """Carry over user-installed files a republish's tarball does not contain (#162474).
+
+    Only paths missing from the freshly published entry are moved; the tarball stays
+    authoritative for anything it ships. Symlinks move as symlinks, never resolved.
+    A per-item failure is logged, never raised: a broken carry-over must not abort a
+    completed republish or its discard.
+    """
+    preserved: list[str] = []
+
+    def carry(relative: Path) -> None:
+        try:
+            source = previous_entry / relative
+            if relative == Path(".pm-stage-pin.json"):
+                return
+            if not (entry / relative).exists() and not (entry / relative).is_symlink():
+                (entry / relative.parent).mkdir(parents=True, exist_ok=True)
+                shutil.move(str(source), str(entry / relative))
+                preserved.append(str(relative))
+                return
+            if (entry / relative).is_dir() and not (entry / relative).is_symlink():
+                for child in sorted(source.iterdir()):
+                    carry(relative / child.name)
+        except OSError as e:
+            LOG.warning("%s: could not preserve %s across republish: %s", package.name, relative, e)
+
+    if previous_entry.exists():
+        for item in sorted(previous_entry.iterdir()):
+            carry(Path(item.name))
+    if preserved:
+        LOG.info("%s: preserved user-installed content across republish: %s",
+                 package.name, ", ".join(preserved))
+    return preserved
+
+
 @contextmanager
 def _publish_entry(package, store, staged, entry, previous_entry, target):
     """Keep rollback live through the caller's native facts commit, if any."""
@@ -378,6 +413,8 @@ def _publish_entry(package, store, staged, entry, previous_entry, target):
         if previous_entry.exists():
             _restore_previous_entry(store, entry, previous_entry)
         raise
+    if previous_entry.exists():
+        _preserve_untracked_content(package, store, previous_entry, entry)
     if previous_entry.exists():
         _discard_entry(store, previous_entry.name)
 
