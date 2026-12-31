@@ -41,6 +41,7 @@ from agent import plugin_live_notes, session_worktrees
 from agent import turn_tool_tally
 from agent.lsp import deferred as lsp_deferred
 from agent.prompt_cache_scope import conversation_id
+from agent.redaction.exception_text import mask_exception_text
 from agent.inline_tool_executors import (
     InlineToolContext, ToolRoute, apply_transform_tool_result,
     emit_on_tool_start, emit_terminal_post_tool_call, resolve_tool_executor, tool_hook_ids, tool_route,
@@ -1439,7 +1440,7 @@ class _ConcurrentBatch:
             logger.info("tool %s cancelled (%.2fs)", ref.name, duration)
             return _ToolOutcome(ref, result, duration, True, False)
         except Exception as tool_error:
-            result = f"Error executing tool '{ref.name}': {tool_error}"
+            result = mask_exception_text(f"Error executing tool '{ref.name}': {tool_error}")
             logger.error("_invoke_tool raised for %s: %s", ref.name, tool_error, exc_info=True)
         duration = time.time() - start
         if not blocked and not dispatched:
@@ -1725,7 +1726,7 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
         return _SequentialDispatch(
             execute=execute,
             spinner=_start_quiet_tool_spinner(agent, function_name, function_args, gate=route is not ToolRoute.CONTEXT_ENGINE),
-            error_result=lambda e: json.dumps({"error": f"{kind} tool '{function_name}' failed: {e}"}),
+            error_result=lambda e: json.dumps({"error": mask_exception_text(f"{kind} tool '{function_name}' failed: {e}")}),
             error_log=f"{owner}.handle_tool_call raised for %s: %s",
         )
 
@@ -1757,7 +1758,7 @@ def _resolve_sequential_dispatch(agent, ref: _ToolCallRef, messages: list) -> _S
         execute=_execute,
         spinner=_start_quiet_tool_spinner(agent, function_name, function_args) if agent.quiet_mode else None,
         middleware_trace_arg=middleware_trace,
-        error_result=lambda e: f"Error executing tool '{function_name}': {e}",
+        error_result=lambda e: mask_exception_text(f"Error executing tool '{function_name}': {e}"),
         error_log="handle_function_call raised for %s: %s",
         handles_keyboard_interrupt=True,
         finish_spinner=bool(agent.quiet_mode),
