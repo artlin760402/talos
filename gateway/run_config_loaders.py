@@ -447,6 +447,34 @@ class GatewayConfigLoadersMixin:
         mode = cls._env_or_cfg_str("HERMES_GATEWAY_BUSY_INPUT_MODE", "display", "busy_input_mode").lower()
         return mode if mode in {"queue", "steer"} else "interrupt"
 
+    @staticmethod
+    def _busy_input_modes_by_platform_from_config(config: dict) -> dict[str, str]:
+        """``display.platforms.<platform>.busy_input_mode`` overrides from one config dict.
+
+        Invalid values are dropped, so resolution falls back to the gateway-wide mode.
+        """
+        from gateway.display_config import _normalise
+        platforms = cfg_get(config, "display", "platforms", default=None)
+        overrides: dict[str, str] = {}
+        if isinstance(platforms, dict):
+            for platform_key, settings in platforms.items():
+                if not isinstance(settings, dict):
+                    continue
+                mode = _normalise("busy_input_mode", settings.get("busy_input_mode"))
+                if mode is not None:
+                    overrides[str(platform_key)] = mode
+        return overrides
+
+    @classmethod
+    def _load_busy_input_mode_by_platform(cls) -> dict[str, str]:
+        """Startup snapshot of the launch profile's per-platform ``busy_input_mode`` overrides.
+
+        Loaded once like ``_load_busy_input_mode()`` so changing an override takes effect at
+        the next gateway start; the per-message busy path never reads config.
+        """
+        from gateway.run import _load_gateway_config
+        return cls._busy_input_modes_by_platform_from_config(_load_gateway_config())
+
     @classmethod
     def _load_busy_text_mode(cls) -> str:
         """Normal busy TEXT follow-up behavior.
@@ -536,6 +564,8 @@ class GatewayConfigLoadersMixin:
         )
         self.__dict__.setdefault("_busy_input_modes_by_profile", {})[profile_name] = input_mode
         self.__dict__.setdefault("_busy_text_modes_by_profile", {})[profile_name] = text_mode
+        self.__dict__.setdefault("_busy_input_modes_by_platform_by_profile", {})[
+            profile_name] = self._busy_input_modes_by_platform_from_config(config)
         self.__dict__.setdefault("_busy_text_timing_by_profile", {})[profile_name] = (
             self._busy_text_timing_from_config(config))
         self.__dict__.setdefault("_human_delay_by_profile", {})[profile_name] = (
@@ -563,7 +593,24 @@ class GatewayConfigLoadersMixin:
         return modes.get(profile_name, fallback) if isinstance(modes, dict) else fallback
 
     def _effective_busy_input_mode(self, source: SessionSource) -> str:
-        """Resolve busy input mode from the routed profile startup snapshot."""
+        """Resolve busy input mode: per-platform display override, else the routed profile snapshot.
+
+        ``display.platforms.<platform>.busy_input_mode`` (snapshotted at startup for the launch
+        profile, or at multiplex startup for a routed profile) wins over the profile/gateway-wide
+        mode in ``_effective_busy_mode``.
+        """
+        profile_name = self._busy_profile_name_for_source(source)
+        if profile_name:
+            by_profile = getattr(self, "_busy_input_modes_by_platform_by_profile", None)
+            overrides = by_profile.get(profile_name) if isinstance(by_profile, dict) else None
+        else:
+            overrides = getattr(self, "_busy_input_modes_by_platform", None)
+        platform = getattr(source, "platform", None)
+        if isinstance(overrides, dict) and platform is not None:
+            from gateway.run import _platform_config_key
+            override = overrides.get(_platform_config_key(platform))
+            if override:
+                return override
         return self._effective_busy_mode(source, "_busy_input_mode")
 
     def _effective_busy_text_mode(self, source: SessionSource) -> str:
