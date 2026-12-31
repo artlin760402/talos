@@ -34,6 +34,8 @@ class RetirementIssue:
     replacement: str
     reasoning_effort: Optional[str] = None  # set for non-reasoning variant migration
     note: Optional[str] = None
+    retires_on: str = RETIREMENT_DATE
+    guide_url: str = MIGRATION_GUIDE_URL
 
 
 def _normalize(model_id: str) -> str:
@@ -114,6 +116,11 @@ def find_retired_xai_refs(config: dict[str, Any]) -> list[RetirementIssue]:
         provider = main_model.get("provider") or config.get("provider")
         if _main_is_xai(main_model.get(key), provider):
             _check(f"model.{key}", main_model.get(key))
+    # Only the web search slot: other providers may still serve grok-build-0.1, and ``auxiliary`` can point at one.
+    search_model = (_section("web", "xai") or {}).get("model")
+    if isinstance(search_model, str) and _normalize(search_model) == "grok-build-0.1":
+        issues.append(RetirementIssue("web.xai.model", search_model, "grok-4.7", retires_on="November 19, 2026",
+                                      guide_url="https://docs.x.ai/developers/release-notes"))
     for slot_name, slot_cfg in (_section("auxiliary") or {}).items():
         if isinstance(slot_cfg, dict):
             _check(f"auxiliary.{slot_name}.model", slot_cfg.get("model"))
@@ -145,6 +152,7 @@ def format_issue(issue: RetirementIssue) -> str:
         parts.append(f'(set reasoning_effort: "{issue.reasoning_effort}")')
     if issue.note:
         parts.append(f"[note: {issue.note}]")
+    parts.append(f"[xAI retirement: {issue.retires_on}]")
     return " ".join(parts)
 
 
@@ -240,8 +248,8 @@ def apply_migration(
             notes.append(f"{issue.config_path} reads {raw} (= {issue.current_model}): "
                          f"set {_env_var_name(raw)}={_written_model(issue)}")
             continue
-        if _is_main_slot(issue.config_path) and raw != issue.current_model:
-            continue  # the scanned main model is not this file's (a managed overlay supplies it)
+        if raw != issue.current_model:
+            continue  # the scanned model is not this file's (a managed overlay supplies it)
         parent[leaf] = _written_model(issue)
         if issue.reasoning_effort and not _is_main_slot(issue.config_path):
             parent["reasoning_effort"] = issue.reasoning_effort
