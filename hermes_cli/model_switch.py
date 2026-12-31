@@ -384,17 +384,16 @@ def resolve_startup_model_route(
     # the model name and the whole prompt goes to its endpoint before it 404s (#73943). The
     # configured ids come from the caller's config, the same source the ``/`` branch below uses.
     from hermes_cli.models import parse_model_input
-    from hermes_cli.providers import custom_provider_slug, provider_identity, resolve_user_provider
+    from hermes_cli.providers import custom_provider_slug
+    from hermes_cli.runtime_provider_custom import startup_pin_keeps_prefix
     custom_ids = {custom_provider_slug(str(entry.get("name") or key), str(key))
                   for key, entry in (user_providers or {}).items() if isinstance(entry, dict)}
     custom_ids.update(custom_provider_slug(str(entry.get("name") or ""))
                       for entry in (custom_providers or []) if isinstance(entry, dict) and _clean(entry.get("name")))
     qualified_provider, qualified_model = parse_model_input(raw, "", custom_ids=custom_ids)
-    pin = provider_identity(pinned_provider) if _clean(pinned_provider) else "auto"
-    if _clean(pinned_provider).lower() == "custom" and not (_custom_endpoint_source() or resolve_user_provider("custom", user_providers or {})):
-        pin = "auto"  # bare custom without an endpoint is the OpenRouter rung, not a pinned endpoint
-    if (qualified_provider and pin != "auto" and raw.split(":", 1)[0].strip().lower() not in ("custom", "moa")
-            and provider_identity(qualified_provider) != pin):
+    if startup_pin_keeps_prefix(
+        pinned_provider, qualified_provider, raw, user_providers=user_providers, custom_providers=custom_providers,
+        has_custom_endpoint=_clean(pinned_provider).lower() == "custom" and bool(_custom_endpoint_source(alias_config))):
         return StartupModelRoute(model=raw)
     if qualified_provider:
         return StartupModelRoute(model=qualified_model, provider=qualified_provider)
@@ -1585,7 +1584,7 @@ def _fell_back_to_openrouter_default(st: _Switch) -> bool:
             and not base_url_host_matches(st.current_base_url, "openrouter.ai"))
 
 
-def _custom_endpoint_source() -> str:
+def _custom_endpoint_source(config: Optional[dict] = None) -> str:
     """The endpoint the credential ladder prefers over its OpenRouter rung for bare ``custom``:
     ``CUSTOM_BASE_URL``, else the config's ``model.base_url`` when that config backs bare custom.
     Non-empty means a resolved URL matching the mirror came from a configured custom endpoint (two
@@ -1597,7 +1596,8 @@ def _custom_endpoint_source() -> str:
             return env_url
         from hermes_cli.runtime_provider import (
             _config_base_url_trustworthy_for_bare_custom, _get_model_config)
-        model_cfg = _get_model_config() or {}
+        raw_model = config.get("model") if isinstance(config, dict) else _get_model_config()
+        model_cfg = raw_model if isinstance(raw_model, dict) else {}
         base = model_cfg.get("base_url") if isinstance(model_cfg.get("base_url"), str) else ""
         provider = model_cfg.get("provider") if isinstance(model_cfg.get("provider"), str) else ""
         base = (base or "").strip()
