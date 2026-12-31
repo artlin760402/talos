@@ -248,12 +248,13 @@ def forget_replaced_usage(agent: Any) -> None:
     set_usage_anchor(agent, None)
 
 
-def _replay_prefix(prefix: list, messages: list) -> list:
-    """The gateway may have moved observed chatter into the current message's context-only block."""
+def _replay_prefix(prefix: list, messages: list, summaries: set) -> list:
+    """The gateway may have moved observed chatter into the current message's context-only block. A row the commit
+    merged its summary into (*summaries*, by uid) stays: that block only has the row's text from before."""
     from session_rules.turns import MESSAGE_UID
 
-    held = {m[MESSAGE_UID] for m in messages if m.get(MESSAGE_UID)}
-    return [m for m in prefix if not m.get("observed") or m.get(MESSAGE_UID) in held]
+    kept = summaries | {m[MESSAGE_UID] for m in messages if m.get(MESSAGE_UID)}
+    return [m for m in prefix if not m.get("observed") or m.get(MESSAGE_UID) in kept]
 
 
 def release_to_committed_history(agent: Any, lease: Any, messages: list) -> list:
@@ -296,7 +297,7 @@ def release_to_committed_history(agent: Any, lease: Any, messages: list) -> list
     agent._last_compression_attempt_in_place = agent._last_compaction_in_place = True  # flush and gateway baselines
     # The commit re-inserted the turn's rows: each dict takes the id and version stamp of its live row.
     stamps = [{key: row[key] for key in ("_row_id", DB_ROW_SNAPSHOT) if key in row} for row in live[at:]]
-    return [*_replay_prefix(live[:at], messages), *({**m, **stamp} for m, stamp in zip(own, stamps))]
+    return [*_replay_prefix(live[:at], messages, summaries), *({**m, **stamp} for m, stamp in zip(own, stamps))]
 
 
 # --- conversation_compression_archive -------------------------------------------------------------
