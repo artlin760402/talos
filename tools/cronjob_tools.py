@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 
@@ -1134,7 +1135,138 @@ def _action_update(job: dict[str, Any], a: dict[str, Any]) -> str:
         {"success": True, "job": _format_job(updated)}, updated, _normalize_deliver_param(a["deliver"])))
 
 
-_JOBLESS_ACTIONS = {"create": _action_create, "list": _action_list}
+# ---------------------------------------------------------------------------
+# Recent delivered output (the "pull" side of cron session-awareness)
+# ---------------------------------------------------------------------------
+#
+# Cron deliveries do NOT land in the interactive conversation history (that was
+# removed in #2313 because assistant-role mirrors broke message alternation).
+# These helpers let the agent read back what its jobs delivered, on demand, by
+# parsing the per-run markdown saved under <cron output dir>/<job_id>/.
+#
+# The saved-file formats are fixed by the scheduler (cron/scheduler.py):
+#   - agent-mode:  "## Response\n\n<delivered text>"
+#   - no_agent:    "<header>\n---\n\n<script stdout>"
+
+
+def _extract_delivered_content(text: str) -> str:
+    """Pull the delivered message body out of a saved cron output document.
+
+    Tries the two real delivery shapes in order, then falls back to stripping
+    the leading metadata header so status/failure docs still yield something.
+    """
+    m = re.search(r"\n##\s*Response\s*\n", text)
+    if m:
+        return text[m.end():].strip()
+    m = re.search(r"\n---[ \t]*\n", text)
+    if m:
+        return text[m.end():].strip()
+    lines = text.splitlines()
+    body_start = 0
+    for i, line in enumerate(lines):
+        if line.startswith(("#", "**")) or not line.strip():
+            body_start = i + 1
+        else:
+            break
+    return "\n".join(lines[body_start:]).strip()
+
+
+def _parse_output_file(path: Path) -> dict[str, Any]:
+    """Parse one saved cron output ``.md`` into structured fields."""
+    text = path.read_text(encoding="utf-8-sig", errors="replace")
+
+    def _grab(pattern: str) -> Optional[str]:
+        m = re.search(pattern, text, re.MULTILINE)
+        return m.group(1).strip() if m else None
+
+    return {
+        "job_id": _grab(r"^\*\*Job ID:\*\*\s*(.+)$"),
+        "name": _grab(r"^#\s*Cron Job:\s*(.+)$"),
+        "run_time": _grab(r"^\*\*Run Time:\*\*\s*(.+)$"),
+        "content": _extract_delivered_content(text),
+    }
+
+
+def _is_safe_output_component(job_id: str) -> bool:
+    """Whether ``job_id`` is a single safe path component under the output root.
+
+    Job IDs scope a filesystem read under the cron output dir. A crafted or
+    unresolved id containing ``..``, path separators, or an absolute path would
+    let the read escape the sandbox and glob ``*.md`` elsewhere. Delegates to
+    ``cron.jobs._job_output_dir``, the containment guard protecting the
+    write/delete side, so both sides accept exactly the same ids.
+    """
+    try:
+        cron_jobs._job_output_dir(job_id)
+    except ValueError:
+        return False
+    return True
+
+
+def _read_recent_outputs(
+    job_id: Optional[str] = None,
+    limit: int = 5,
+    output_root: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """Return the most recent delivered cron outputs, newest first.
+
+    When ``job_id`` is given, scope to that one job; otherwise scan every job's
+    output directory and interleave by recency. ``output_root`` is injectable
+    for tests; production resolves the active cron store's output dir.
+    """
+    root = Path(output_root) if output_root is not None else cron_jobs.get_cron_output_dir()
+
+    if not root.is_dir():
+        return []
+
+    if job_id:
+        if not _is_safe_output_component(job_id):
+            logger.warning(
+                "Ignoring unsafe cron output job_id %r (path-escape attempt)", job_id
+            )
+            return []
+        job_dir = root / str(job_id).strip()
+        dirs = [job_dir] if job_dir.is_dir() else []
+    else:
+        dirs = [d for d in root.iterdir() if d.is_dir()]
+
+    files: list[Path] = []
+    for d in dirs:
+        files.extend(d.glob("*.md"))
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    outputs: list[dict[str, Any]] = []
+    for p in files[: max(1, limit)]:
+        try:
+            outputs.append(_parse_output_file(p))
+        except OSError as e:  # never let one unreadable file sink the read
+            logger.debug("Skipping unreadable cron output %s: %s", p, e)
+    return outputs
+
+
+def _action_output(a: dict[str, Any]) -> str:
+    """Read what cron jobs recently delivered: their messages never enter chat history."""
+    job_id = a.get("job_id")
+    resolved_id = job_id
+    if job_id:
+        try:
+            match = resolve_job_ref(job_id)
+        except (AmbiguousJobReference, TypeError, KeyError):
+            match = None
+        if isinstance(match, dict) and match.get("id"):
+            resolved_id = match["id"]
+        # else: fall back to the raw value; the reader rejects unsafe ids
+    outputs = _read_recent_outputs(job_id=resolved_id, limit=a.get("limit") or 5)
+    return _dumps({"success": True, "count": len(outputs), "outputs": outputs})
+
+
+_JOBLESS_ACTIONS = {
+    "create": _action_create,
+    "list": _action_list,
+    "output": _action_output,
+    "outputs": _action_output,
+    "history": _action_output,
+}
 
 
 def _action_cancel(job: dict[str, Any], a: dict[str, Any]) -> str:
@@ -1218,6 +1350,7 @@ def cronjob(
     workdir: Optional[str] = None,
     no_agent: Optional[bool] = None,
     attach_to_session: Optional[bool] = None,
+    limit: Optional[int] = None,
     monitor_script: Optional[str] = None,
     monitor_url: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
@@ -1288,7 +1421,11 @@ Jobs run in a fresh session with no current-chat context, so prompts must be sel
             "paused_reason": {"type": "string", "description": "Create only: auditable reason; requires paused=true."},
             "action": {
                 "type": "string",
-                "description": "One of: create, list, update, pause, resume, remove, run, cancel. When action=create, the 'schedule' and 'prompt' fields are REQUIRED."
+                "description": "One of: create, list, output, update, pause, resume, remove, run, cancel. When action=create, the 'schedule' and 'prompt' fields are REQUIRED. action=output reads recently delivered cron results (job_id optional)."
+            },
+            "limit": {
+                "type": "integer",
+                "description": "For action=output: how many recent deliveries to return (default 5)."
             },
             "job_id": {
                 "type": "string",
@@ -1408,7 +1545,7 @@ def check_cronjob_requirements() -> bool:
 _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
-    "paused_reason", "pinned", "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response")
+    "limit", "paused_reason", "pinned", "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response")
 
 
 def _trim_source_failures_for_model(result: str) -> str:
