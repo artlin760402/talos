@@ -15,7 +15,7 @@ import logging
 import sys
 import time
 from collections import Counter
-from typing import TYPE_CHECKING, Any, Optional, Protocol, Sequence, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol, Sequence, runtime_checkable
 
 if TYPE_CHECKING:
     from persistence.conversation.messages import HeldMessage
@@ -376,12 +376,14 @@ def post_commit_annotations():
 
 
 def commit_compaction(
-    session_db: Any, persistence: Any, session_id: str, compacted_messages: list[dict[str, Any]], **kwargs: Any,
+    session_db: Any, persistence: Any, session_id: str, compacted_messages: list[dict[str, Any]], *,
+    durable_view: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None, **kwargs: Any,
 ) -> None:
     """``archive_and_compact(session_id, compacted_messages, **kwargs)``: ``MessageRepository.compact`` on the
     storage interface handle *persistence*, which stamps each dict with the row state the commit gave it as
     the store's own writer does, else the method of *session_db*, a client of the file's owner. Held dicts
-    become held records; a ``None`` ``covered_ids`` keeps the watermark path."""
+    become held records; a ``None`` ``covered_ids`` keeps the watermark path. *durable_view* maps a live dict
+    to the one its row is written from (the turn's persist override); row state still lands on the live dict."""
     # A replay notice has no original to rewind or copy. The surviving partial
     # batch regenerates its notice on the next read. Keep the caller's view intact.
     from persistence.conversation.messages import (
@@ -405,8 +407,12 @@ def commit_compaction(
     # Transcript-only writes must still bind to adapters predating the prompt keyword.
     system_prompt = kwargs.pop("system_prompt", None)
     prompt = {} if system_prompt is None else {"system_prompt": system_prompt}
+    views = [m if durable_view is None else durable_view(m) for m in compacted_messages]
     if persistence is None:
-        session_db.archive_and_compact(session_id, compacted_messages, **kwargs, **prompt)
+        session_db.archive_and_compact(session_id, views, **kwargs, **prompt)
+        for message, view in zip(compacted_messages, views):
+            if view is not message:  # a writer that stamps its input stamped the copy
+                message.update((k, v) for k, v in view.items() if k not in ("content", "api_content"))
         return
 
     def held(key: str) -> Optional[tuple[HeldMessage, ...]]:
@@ -415,7 +421,7 @@ def commit_compaction(
 
     watermark, covered_ids = kwargs.get("watermark"), kwargs.get("covered_ids")
     result = persistence.messages.compact(
-        SessionId(session_id), [NewMessage.from_live(m) for m in compacted_messages],
+        SessionId(session_id), [NewMessage.from_live(m) for m in views],
         watermark=None if watermark is None else Watermark(MessageId(int(watermark)) if watermark else None),
         carried_tail_count=kwargs.get("tail_count", 0), lock_holder=kwargs.get("lock_holder"),
         model_config_patch=kwargs.get("model_config_patch"), carried=held("carried_messages") or (),
