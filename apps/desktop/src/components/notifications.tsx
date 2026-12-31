@@ -16,6 +16,7 @@ import { closedErrorCopy } from '@/app/discovery/closed-error-copy'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { CardStack, type CardStackAction } from '@/components/ui/card-stack'
+import { closeModals } from '@/components/ui/close-modals'
 import { Codicon } from '@/components/ui/codicon'
 import { CopyButton } from '@/components/ui/copy-button'
 import { $openSheets } from '@/components/ui/open-sheets'
@@ -407,8 +408,9 @@ function AskSlot({ notification, stack }: { notification: AppNotification; stack
       notification={{ ...notification, origin }}
       onAsk={ask => {
         void stack.depart(() => {
-          ask()
           dismissNotification(notification.id)
+          // The chat opens on the page, under any sheet or dialog.
+          void closeModals().then(ask)
         })
       }}
     />
