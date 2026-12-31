@@ -76,8 +76,10 @@ export const $projects = atom<ProjectInfo[]>([])
 // existing import path keeps working — projects.ts remains its only writer.
 import { pickProjectFolder, pickProjectFolders } from './project-folder-picker'
 import { $projectTree } from './project-tree'
+import { coalesceProjectTreeRefresh } from './project-tree-refresh'
 import { confirmLowDiskRetry, worktreeLowDiskOf } from './worktree-low-disk'
 export { $projectTree }
+export { $projectTreeLoading } from './project-tree-refresh'
 export { pickProjectFolder, pickProjectFolders }
 
 let projectTreeConnectionId: null | string = null
@@ -88,11 +90,6 @@ export function getProjectTreeConnectionId(): null | string {
 }
 export const $activeProjectId = atom<null | string>(null)
 
-// The authoritative project -> repo -> lane tree (overview), served by
-// `projects.tree`. Lanes carry counts + structure; per-project session rows are
-// fetched lazily on drill-in via `fetchProjectSessions`. This is the single
-// source of project membership — the desktop no longer derives it.
-export const $projectTreeLoading = atom(false)
 // Backend-resolved session -> project owner, the ONE authority the row
 // classifiers (filter, bucket, color, label) and the lane overlay share, so a
 // sibling worktree the git probe assigned to its repo project never re-files
@@ -464,8 +461,6 @@ async function gatewaySupportsProjectSessionsPaging(gateway: HermesGateway): Pro
   return gateway.projectSessionsPaging === true
 }
 
-let projectTreeRefreshGeneration = 0
-
 // Like REST session-list rows, tree-only rows need their registry owner, stamped
 // at the response boundary rather than derived on click. The canonical stamper
 // owns the rules: a row that already names an owner is never re-owned, and
@@ -574,114 +569,105 @@ function applyProjectTreePayload(
   }
 }
 
-async function refreshProjectTreeOn(context: ActiveProjectsContext): Promise<void> {
-  const generation = ++projectTreeRefreshGeneration
-  const { gateway, profile } = context
+async function requestProjectTree(context: ActiveProjectsContext | null, previewLimit: number, latest: () => boolean) {
+  // All profiles uses the REST fan-out. One gateway's projects.tree would
+  // only describe its own slice of that view.
+  if (!context) {
+    const fetchStartedAt = nextDeltaFenceTick()
+    const res = await hermesApi<ProjectTreePayload>({
+      path: `/api/profiles/projects/tree?preview_limit=${previewLimit}`,
+      timeoutMs: PROJECT_TREE_REQUEST_TIMEOUT_MS
+    })
 
-  if (activeGateway() === gateway) {
-    $projectTreeLoading.set(true)
+    return { fetchStartedAt, res }
   }
+
+  const { gateway, profile } = context
+  const paged = await gatewaySupportsProjectSessionsPaging(gateway)
+
+  if (!latest()) {
+    return null
+  }
+
+  const pinnedIds = paged ? scopedPinnedIdsForConnection(context.connectionId) : []
+  const requestParams = paged
+    ? projectParams(
+        {
+          per_project_limit: PROJECT_SESSIONS_PAGE_SIZE,
+          ...(pinnedIds.length ? { pinned_ids: pinnedIds } : {})
+        },
+        profile
+      )
+    : projectParams({ preview_limit: previewLimit }, profile)
+  let res: ProjectTreePayload
+  let fetchStartedAt = nextDeltaFenceTick()
 
   try {
-    const paged = await gatewaySupportsProjectSessionsPaging(gateway)
-    const pinnedIds = paged ? scopedPinnedIdsForConnection(context.connectionId) : []
-    const requestParams = paged
-      ? projectParams(
-          {
-            per_project_limit: PROJECT_SESSIONS_PAGE_SIZE,
-            ...(pinnedIds.length ? { pinned_ids: pinnedIds } : {})
-          },
-          profile
-        )
-      : projectParams({ preview_limit: projectTreePreviewLimit() }, profile)
-    let res: ProjectTreePayload
-    let fetchStartedAt = nextDeltaFenceTick()
-
-    try {
-      res = await gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', requestParams)
-    } catch (error) {
-      // A remote source switch can leave the first read RPC on a newly-opened
-      // socket without a response even though the gateway remains healthy.
-      // Retry once only while this exact gateway/profile is still foreground;
-      // missing-method and other authoritative failures stay visible as-is.
-      if (!isRetryableProjectTreeReadError(error) || !stillOnProjectsContext(context)) {
-        throw error
-      }
-
-      fetchStartedAt = nextDeltaFenceTick()
-      res = await gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', requestParams)
+    res = await gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', requestParams)
+  } catch (error) {
+    // A newly opened socket can drop its first read. A pending refresh
+    // already replaces this request, so only retry a still-current read.
+    if (!isRetryableProjectTreeReadError(error) || !latest()) {
+      throw error
     }
 
-    if (generation !== projectTreeRefreshGeneration || !stillOnProjectsContext(context)) {
-      return
-    }
-
-    applyProjectTreePayload(res, context, fetchStartedAt, profile)
-    markProjectsRpcSuccess()
-  } catch (err) {
-    if (generation === projectTreeRefreshGeneration && stillOnProjectsContext(context)) {
-      markProjectsRpcFailure(err)
-    }
-  } finally {
-    if (generation === projectTreeRefreshGeneration && activeGateway() === gateway) {
-      $projectTreeLoading.set(false)
-    }
+    fetchStartedAt = nextDeltaFenceTick()
+    res = await gatewayRequestOn<ProjectTreePayload>(gateway, 'projects.tree', requestParams)
   }
+
+  return { fetchStartedAt, res }
 }
 
-// Pull the authoritative project tree (overview structure + counts + preview
-// sessions + the scoped-session-id set). Best-effort: a failure leaves the
-// cached tree intact so the sidebar doesn't flicker.
+function refreshProjectTreeOn(context: ActiveProjectsContext | null): Promise<void> {
+  const owner = context ?? projectRowOwner()
+  const previewLimit = projectTreePreviewLimit()
+  const current = () => {
+    const active = projectRowOwner()
+
+    return (
+      (!context || activeGateway() === context.gateway) &&
+      active.connectionId === owner.connectionId &&
+      active.stampLocal === owner.stampLocal &&
+      projectTreePreviewLimit() === previewLimit &&
+      (context ? projectProfile() === context.profile : viewingAllProfiles())
+    )
+  }
+
+  return coalesceProjectTreeRefresh(current, async latest => {
+    try {
+      const result = await requestProjectTree(context, previewLimit, latest)
+
+      if (result && latest()) {
+        applyProjectTreePayload(result.res, owner, result.fetchStartedAt, context?.profile ?? 'all')
+        markProjectsRpcSuccess()
+      }
+    } catch (err) {
+      if (latest()) {
+        markProjectsRpcFailure(err)
+      }
+    }
+  })
+}
+
+// Best-effort: a failure leaves the cached tree intact so the sidebar doesn't flicker.
 export async function refreshProjectTree(): Promise<void> {
   dropOtherAgentsProjectTree()
 
   if (viewingAllProfiles()) {
-    await refreshProjectTreeAcrossProfiles()
-
-    return
+    return refreshProjectTreeOn(null)
   }
 
   try {
-    await refreshProjectTreeOn(await activeProjectsContext())
+    const gateway = activeGateway()
+    const profile = projectProfile()
+    const context =
+      gateway?.connectionState === 'open' && profile
+        ? { ...projectRowOwner(), gateway, profile }
+        : await activeProjectsContext()
+
+    await refreshProjectTreeOn(context)
   } catch {
     // Backend may not be ready; keep the last known tree.
-  }
-}
-
-// The grouped sidebar in all-profiles mode. `projects.tree` answers for one
-// backend's own profile, so it can only ever describe a slice of this view;
-// the REST fan-out reads every profile's databases directly instead of asking
-// us to hold a backend open per profile just to draw lanes.
-async function refreshProjectTreeAcrossProfiles(): Promise<void> {
-  const owner = projectRowOwner()
-  const generation = ++projectTreeRefreshGeneration
-  $projectTreeLoading.set(true)
-
-  try {
-    const fetchStartedAt = nextDeltaFenceTick()
-    const res = await hermesApi<ProjectTreePayload>({
-      path: `/api/profiles/projects/tree?preview_limit=${projectTreePreviewLimit()}`,
-      timeoutMs: PROJECT_TREE_REQUEST_TIMEOUT_MS
-    })
-
-    // A profile switch mid-flight leaves this payload describing the wrong
-    // scope; the newer refresh owns the tree.
-    if (
-      generation !== projectTreeRefreshGeneration ||
-      !viewingAllProfiles() ||
-      activeGatewayConnectionId() !== owner.connectionId
-    ) {
-      return
-    }
-
-    applyProjectTreePayload(res, owner, fetchStartedAt, 'all')
-    markProjectsRpcSuccess()
-  } catch (err) {
-    markProjectsRpcFailure(err)
-  } finally {
-    if (generation === projectTreeRefreshGeneration) {
-      $projectTreeLoading.set(false)
-    }
   }
 }
 
@@ -1924,15 +1910,21 @@ export async function addProjectFolders(id: string, paths: string[]): Promise<vo
 // one-keystroke version of new project → enter → new session. Like goToProject,
 // this is an open-from-nowhere: an occupied main gets a stacked tab, not stolen.
 export async function openFolderAsProject(dir?: string): Promise<void> {
+  // A folder selected on one agent must never create a project or open a
+  // session on another while the picker or overview request is pending.
+  const owner = activeAgentKey()
   const target = (dir ?? (await pickProjectFolder()) ?? '').trim()
 
-  if (!target) {
+  if (!target || owner !== activeAgentKey()) {
     return
   }
 
   // Refresh first so the membership check runs against live truth — a repo
   // cloned since the last scan should enter its auto project, not double-create.
   await refreshProjectTree()
+  if (owner !== activeAgentKey()) {
+    return
+  }
 
   const existing = projectIdForCwd(target)
 
@@ -1949,15 +1941,20 @@ export async function openFolderAsProject(dir?: string): Promise<void> {
     try {
       const created = await createProject({ name, folders: [target], primaryPath: target, use: true })
 
-      if (created) {
+      if (created && owner === activeAgentKey()) {
         enterProject(created.id)
       }
     } catch (err) {
+      if (owner !== activeAgentKey()) {
+        return
+      }
       // Stale backend (no projects.* RPC) or a failed write: still open the
       // folder as a plain workspace session below — the project row can wait.
       notify({ kind: 'warning', durationMs: 0, message: err instanceof Error ? err.message : String(err) })
     }
   }
 
-  requestStartWorkSession(target, undefined, { openTab: true })
+  if (owner === activeAgentKey()) {
+    requestStartWorkSession(target, undefined, { openTab: true })
+  }
 }
