@@ -2,10 +2,13 @@
 Schema, validation and a thin dispatcher; the UI lives in a platform-provided
 callback (cli.py, gateway/run.py, tui_gateway)."""
 
+from copy import deepcopy
 import json
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from approval.human_input_hooks import ClarifyQuestion, human_input_request
+from tools.arg_coercion import coerce_tool_args
+from tools.deferral import resolve_underlying_call
 
 MAX_CHOICES = 4  # the UI always appends an "Other (type your answer)" row
 MAX_QUESTIONS = 5  # independent questions per call
@@ -114,9 +117,72 @@ def _result(normalized: list[dict], reply: dict, shown: list[dict] | None = None
     return json.dumps(result, ensure_ascii=False)
 
 
-def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
+def _resolve_clarify_call(tc) -> tuple[bool, dict[str, Any]]:
+    """Return ``(is_clarify, resolved_args)`` matching dispatch, including ``tool_call`` deferral."""
+    fn = tc.get("function") if isinstance(tc, dict) else getattr(tc, "function", None)
+    name = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", None)
+    if name not in ("clarify", "tool_call"):
+        return False, {}
+    raw_args = fn.get("arguments") if isinstance(fn, dict) else getattr(fn, "arguments", None)
+    if isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            return False, {}
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    else:
+        return False, {}
+    if not isinstance(args, dict):
+        return False, {}
+    if name == "tool_call":
+        underlying_name, underlying_args, error = resolve_underlying_call(args)
+        if error or underlying_name != "clarify" or not isinstance(underlying_args, dict):
+            return False, {}
+        return True, underlying_args
+    return True, args
+
+
+def is_clarify_tool_call(tc) -> bool:
+    """Return True when ``tc`` dispatches to ``clarify`` (directly or via ``tool_call``)."""
+    is_clarify, _ = _resolve_clarify_call(tc)
+    return is_clarify
+
+
+def extract_clarify_contexts(tool_calls) -> list[str]:
+    """Return deduplicated user-visible ``context`` strings from valid ``clarify`` tool calls."""
+    seen: list[str] = []
+    for tc in tool_calls or ():
+        is_clarify, args = _resolve_clarify_call(tc)
+        if not is_clarify:
+            continue
+        checked = coerce_tool_args("clarify", deepcopy(args))
+        _, error = _normalize_questions(checked.get("questions"))
+        if error:
+            continue
+        ctx = checked.get("context")
+        if isinstance(ctx, str):
+            cleaned = ctx.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+    return seen
+
+
+def extract_clarify_context(tool_calls) -> str:
+    """Return deduplicated user-visible ``context`` strings from ``clarify`` tool calls in order."""
+    return "\n\n".join(extract_clarify_contexts(tool_calls))
+
+
+def clarify_tool(
+    questions,
+    callback: Optional[Callable] = None,
+    context: Optional[str] = None,
+) -> str:
     """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
-    is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list."""
+    is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list.
+    Optional ``context`` is published once above the question card by the agent turn runner."""
+    if context is not None and not isinstance(context, str):
+        return tool_error("context must be a string.")
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
@@ -163,7 +229,9 @@ CLARIFY_SCHEMA = {
     "name": "clarify",
     "description": (
         "Ask the user one or more questions when you need a decision or feedback. "
-        "Pass every question "
+        "If the user needs background to answer (findings, a plan, tradeoffs), "
+        "pass it in `context` — the user cannot see your reasoning/thinking, "
+        "and `context` is shown once above the question card. Pass every question "
         "in `questions` — a single question is a "
         "one-entry array, and several INDEPENDENT questions belong in ONE "
         "call (one form beats a chain of clarify calls; if one answer would "
@@ -185,6 +253,16 @@ CLARIFY_SCHEMA = {
     "parameters": {
         "type": "object",
         "properties": {
+            "context": {
+                "type": "string",
+                "description": (
+                    "Optional user-visible explanation shown once above the question card "
+                    "(Markdown supported). The user CANNOT see your reasoning/thinking blocks "
+                    "— put the full findings, plan, diff summary, or stakes they need to "
+                    "decide here, never a pointer like 'see above'. Answer options still go "
+                    "only in each question's choices."
+                ),
+            },
             "questions": {
                 "type": "array",
                 "minItems": 1,
@@ -221,7 +299,9 @@ registry.register(
     name="clarify",
     toolset="clarify",
     schema=CLARIFY_SCHEMA,
-    handler=lambda args, **kw: clarify_tool(args.get("questions"), callback=kw.get("callback")),
+    handler=lambda args, **kw: clarify_tool(
+        args.get("questions"), callback=kw.get("callback"), context=args.get("context")
+    ),
     check_fn=check_clarify_requirements,
     emoji="❓",
     self_checked_args=("questions",),
