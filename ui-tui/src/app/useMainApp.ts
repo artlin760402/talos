@@ -1310,7 +1310,7 @@ export function useMainApp(gw: GatewayClient) {
 
   const answerVaultUnlock = useCallback(
     (password: string) => {
-      if (!overlay.vaultUnlock) {
+      if (!overlay.vaultUnlock || !capturePromptResponseGuard('vaultUnlock', overlay.vaultUnlock)()) {
         return
       }
 
@@ -1330,7 +1330,7 @@ export function useMainApp(gw: GatewayClient) {
 
   const answerVaultSaveLogin = useCallback(
     (identifier: string, password: string) => {
-      if (!overlay.vaultSaveLogin) {
+      if (!overlay.vaultSaveLogin || !capturePromptResponseGuard('vaultSaveLogin', overlay.vaultSaveLogin)()) {
         return
       }
 
@@ -1357,7 +1357,7 @@ export function useMainApp(gw: GatewayClient) {
 
   const answerVaultCode = useCallback(
     (code: string) => {
-      if (!overlay.vaultCode) {
+      if (!overlay.vaultCode || !capturePromptResponseGuard('vaultCode', overlay.vaultCode)()) {
         return
       }
 
