@@ -31,7 +31,13 @@ import {
 import { type SourceChannelName, type SourceUpdate, sourceUpdateEnvironment } from './checkout-source'
 import { type MarkerHelperOp, type MarkerHelperVerdict, readHandoffProtocol, runMarkerHelper } from './marker-helper'
 
-import type { UpdaterApplyResultWire, UpdaterMechanism, UpdaterStatusWire, UpdaterStrategy } from './index'
+import type {
+  UpdaterApplyOptions,
+  UpdaterApplyResultWire,
+  UpdaterMechanism,
+  UpdaterStatusWire,
+  UpdaterStrategy
+} from './index'
 
 function isValidPid(pid: number | undefined): pid is number {
   return pid !== undefined && Number.isInteger(pid)
@@ -62,6 +68,8 @@ export interface CheckoutStrategyDeps {
    * host it would become a competing long-poll consumer (#117529).
    */
   remoteGatewayActive: () => boolean
+  /** What this device's gateway is doing: on macOS and Linux `hermes update` waits for it. */
+  activeWork: () => Promise<readonly unknown[]>
 
   emitUpdateProgress: (payload: { stage: string; message: string; percent: number | null }) => void
   rememberLog: (chunk: unknown) => void
@@ -431,16 +439,17 @@ export function createCheckoutStrategy(deps: CheckoutStrategyDeps): CheckoutStra
     return failure
   }
 
-  async function apply(): Promise<UpdaterApplyResultWire> {
-    const result: UpdaterApplyResultWire = await applyBody()
+  async function apply(opts?: UpdaterApplyOptions): Promise<UpdaterApplyResultWire> {
+    const stopActiveWork: boolean = !deps.isWindows && opts?.stopActiveWork === true
+    const result: UpdaterApplyResultWire = await applyBody(stopActiveWork)
     result.mechanism = mechanism
 
     return result
   }
 
-  return { mechanism, check, apply }
+  return { mechanism, check, apply, ...(deps.isWindows ? {} : { activeWork: deps.activeWork }) }
 
-  async function applyBody(): Promise<UpdaterApplyResultWire> {
+  async function applyBody(stopActiveWork: boolean): Promise<UpdaterApplyResultWire> {
     const status: UpdaterStatusWire = await check({ force: true })
 
     if (!status.supported || status.error) {
@@ -485,7 +494,7 @@ export function createCheckoutStrategy(deps: CheckoutStrategyDeps): CheckoutStra
       // script owns swap/relaunch, and the app is DEAD during the update so
       // there is nothing to reap around. Checkouts that predate the script
       // get the manual `hermes update` card once; their next update pulls it.
-      return await applyPosixHandoff(targetArgs, targetLabel, manualCommand)
+      return await applyPosixHandoff(targetArgs, targetLabel, manualCommand, stopActiveWork)
     }
 
     if (!updater || status.channel) {
@@ -657,7 +666,8 @@ export function createCheckoutStrategy(deps: CheckoutStrategyDeps): CheckoutStra
   async function applyPosixHandoff(
     targetArgs: string[],
     targetLabel: string,
-    manualCommand: string
+    manualCommand: string,
+    stopActiveWork: boolean
   ): Promise<UpdaterApplyResultWire> {
     const updateRoot = deps.resolveUpdateRoot()
     const handoff = resolvePosixScriptHandoff(updateRoot)
@@ -697,6 +707,10 @@ export function createCheckoutStrategy(deps: CheckoutStrategyDeps): CheckoutStra
     // (#117529). Keep --gateway for the local-ownership default.
     if (deps.remoteGatewayActive()) {
       args.push('--no-gateway')
+    }
+
+    if (stopActiveWork) {
+      args.push('--force')
     }
 
     const handoffStartedAt = Date.now()
