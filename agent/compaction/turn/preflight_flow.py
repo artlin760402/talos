@@ -527,6 +527,36 @@ def _codex_native_auto_compaction(agent: Any) -> bool:
     return codex_app_server_owns_compaction(agent.api_mode, compaction_config(agent).codex_app_server_auto_compaction)
 
 
+def _delegated_runtime_skips_auto_compaction(agent: Any) -> bool:
+    """True when the active delegated runtime owns its own compaction so Hermes must not
+    initiate preflight auto-compaction."""
+    from agent.delegated_runtime import delegated_runtime_for_agent
+
+    spec = delegated_runtime_for_agent(agent)
+    if spec is None:
+        return False
+    if spec.api_mode == "codex_app_server":
+        return _codex_native_auto_compaction(agent)
+    return not spec.supports_hermes_compaction
+
+
+def _log_delegated_preflight_skip(agent: Any) -> None:
+    """Log why Hermes skipped preflight auto-compaction for a delegated runtime."""
+    delegated_mode = getattr(agent, "api_mode", None)
+    if delegated_mode == "codex_app_server":
+        _turn_context_logger.info(
+            "Skipping Hermes preflight compression for codex app-server "
+            "(mode=%s); Hermes will not start thread compaction here.",
+            getattr(agent, "codex_app_server_auto_compaction", "native"),
+        )
+        return
+    _turn_context_logger.info(
+        "Skipping Hermes preflight compression for delegated runtime %s; "
+        "Hermes will not start thread compaction here.",
+        delegated_mode,
+    )
+
+
 def _preflight_compression(
     agent: Any, out: CompactionOutcome, system_message: Optional[str], user_message: Any,
     effective_task_id: str, plugin_user_context: str = "",
@@ -572,7 +602,7 @@ def _preflight_compression(
         if isinstance(_snapshot_val, int) and not isinstance(_snapshot_val, bool):
             agent._turn_preflight_display_snapshot = _snapshot_val
     _preflight_deferred = _defers_to_real_usage(agent, _compressor, _preflight_tokens)
-    _codex_native_auto = plan.strategy == "native_codex"
+    _codex_native_auto = plan.strategy == "native_codex" or _delegated_runtime_skips_auto_compaction(agent)
 
     _maybe_seed = getattr(_compressor, "maybe_seed_preflight_display_tokens", None)
     if not _preflight_deferred and callable(_maybe_seed):
@@ -605,11 +635,14 @@ def _preflight_compression(
             agent.session_id or "none",
         )
     elif _verdict.reason == HOST_OWNS_COMPACTION:
-        _turn_context_logger.info(
-            "Skipping Hermes preflight compression for codex app-server "
-            "(mode=%s); Hermes will not start thread compaction here.",
-            compaction_config(agent).codex_app_server_auto_compaction,
-        )
+        if _delegated_runtime_skips_auto_compaction(agent):
+            _log_delegated_preflight_skip(agent)
+        else:
+            _turn_context_logger.info(
+                "Skipping Hermes preflight compression for codex app-server "
+                "(mode=%s); Hermes will not start thread compaction here.",
+                compaction_config(agent).codex_app_server_auto_compaction,
+            )
     if _should_compress_now:
         # Managed local runtime: growing the window beats compressing (ladder order;
         # same seam as _maybe_grow_local_window in the loop).
