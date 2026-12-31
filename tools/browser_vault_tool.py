@@ -254,8 +254,11 @@ def _ensure_supervisor(task_id: str):
     if supervisor is not None:
         return supervisor
     from browser.session import session_for_task
-    from browser.session_cdp import get_dialog_policy_config, resolve_cdp_override
+    from browser.session_cdp import (  # health: allow PLC0415 -- only a fill with nothing attached needs it
+        attach_configured_browser, get_dialog_policy_config, resolve_cdp_override)
 
+    if (supervisor := attach_configured_browser(task_id)) is not None:
+        return supervisor
     cdp_url = str(session_for_task(task_id).get("cdp_url") or "")
     if not cdp_url:
         return None
