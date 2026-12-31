@@ -1692,6 +1692,28 @@ def _prune_hook(compressor: Any, *, explicit_accept: bool = False) -> Any:
     return prune
 
 
+def _prune_cache_kwargs(
+    agent: Any, prune: Any, messages: list, current_tokens: int, *, cold_cache: bool | None = None,
+) -> dict[str, Any]:
+    from agent.compaction.summary import accepts_keyword_argument
+
+    kwargs: dict[str, Any] = {}
+    if accepts_keyword_argument(prune, "cold_cache"):  # older plugin engines keep their signature
+        from agent.prompt_cache_clock import prompt_cache_is_cold
+
+        kwargs["cold_cache"] = prompt_cache_is_cold(agent) if cold_cache is None else cold_cache
+    if accepts_keyword_argument(prune, "protect_prefix", explicit=True):
+        from agent.codex_responses_adapter import reasoning_prefix_length
+        from agent.compaction.stubs import ProactivePruneMixin
+
+        # Avoid scanning history on every tool round when the built-in warm trigger is off.
+        if (not kwargs.get("cold_cache") and getattr(prune, "__func__", None) is ProactivePruneMixin.prune_tool_results_only
+                and not prune.__self__.would_proactively_prune(current_tokens)):
+            return kwargs
+        kwargs["protect_prefix"] = reasoning_prefix_length(agent, messages)
+    return kwargs
+
+
 def _proactive_tool_result_prune(
     agent: Any, compressor: Any, messages: list, current_tokens: int, *, turn_start: int | None = None,
     effective_task_id: Any = None, cold_cache: bool | None = None, accept: Any = None,
@@ -1728,15 +1750,12 @@ def _proactive_tool_result_prune(
     kwargs: dict[str, Any] = {"current_tokens": current_tokens}
     if accept is not None:
         kwargs["accept"] = accept
-    if accepts_keyword_argument(prune, "cold_cache"):  # older plugin engines keep their signature
-        from agent.prompt_cache_clock import prompt_cache_is_cold
-
-        kwargs["cold_cache"] = prompt_cache_is_cold(agent) if cold_cache is None else cold_cache
     if account_as_cold is not None and accepts_keyword_argument(prune, "account_as_cold"):
         kwargs["account_as_cold"] = account_as_cold
     if isinstance(turn_start, int) and accepts_keyword_argument(prune, "turn_start"):
         kwargs["turn_start"] = turn_start  # the running turn is never shortened
     try:
+        kwargs.update(_prune_cache_kwargs(agent, prune, messages, current_tokens, cold_cache=cold_cache))
         pruned_msgs, pruned_n = prune(messages, **kwargs)
     except Exception:
         logger.debug("proactive tool-result prune failed; skipping", exc_info=True)
