@@ -786,16 +786,21 @@ def get_compression_chain(holder: ReadHolder, session_id: str) -> list[str]:
 
 def get_compression_chains(holder: ReadHolder, session_ids: Collection[str]) -> dict[str, list[str]]:
     """``get_compression_chain`` of each of *session_ids*, in one query."""
+    with holder._read_ctx() as conn:
+        return compression_chains_on(conn, session_ids)
+
+
+def compression_chains_on(conn, session_ids: Collection[str]) -> dict[str, list[str]]:
+    """``get_compression_chains`` on a connection the caller already reads from."""
     if not session_ids:
         return {}
     ids = (json.dumps(list(session_ids)),)
-    with holder._read_ctx() as conn:
-        try:
-            steps = fetch_rows(conn, _CHAIN_STEPS_SQL, ids)
-        except sqlite3.OperationalError as exc:
-            if "created_source" not in str(exc):
-                raise
-            steps = fetch_rows(conn, _CHAIN_STEPS_SQL_WITHOUT_CREATED, ids)
+    try:
+        steps = fetch_rows(conn, _CHAIN_STEPS_SQL, ids)
+    except sqlite3.OperationalError as exc:
+        if "created_source" not in str(exc):
+            raise
+        steps = fetch_rows(conn, _CHAIN_STEPS_SQL_WITHOUT_CREATED, ids)
     step_from = {row["parent"]: row for row in steps}
     return {session_id: _walk_compression_chain(session_id, step_from.get) for session_id in session_ids}
 
