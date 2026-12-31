@@ -429,6 +429,25 @@ Both roles retain `execute_code` (programmatic tool calling) so children can bat
 - `delegation.subagent_auto_approve` defaults to `false`. The noninteractive worker approval callback normally denies commands needing approval. Enabling it grants those requests without asking. It is not a way to forward requests to chat; leave it off for untrusted tasks.
 - `delegation.max_summary_chars` caps the summary returned to the parent at 24,000 characters by default. A smaller context budget can shorten it further. Zero removes only the static cap. Save large results to a file and return its path.
 
+## Shared Board (`delegate_board`)
+
+Sibling children of one `delegate_task` batch can share findings through the `delegate_board` tool instead of talking only back to the parent. The board is opt-in: set `delegation.shared_board: true` (default `false`) and every child of the batch (leaf workers and orchestrators alike) gets the tool; with the setting off, delegation behaves as before and no child gets it. Children of the same batch read and write the same per-batch board, so a worker can see what its siblings already established and avoid repeating their work. The parent session has no board; the tool returns an error outside a delegation batch.
+
+The `delegation_board` toolset is not a user-switchable toggle: `hermes tools` does not list it, no wildcard or implicit all-tools selection adds it, and a child whose parent or routed profile disables `delegation_board` (or whose profile's saved tool list leaves it out) does not get it. It takes an `action`:
+
+- `post`: add an entry. `kind` is `note` (default) or `finding`; `text` is capped at 500 characters. An identical `(kind, text)` pair already on the board is returned instead of added again.
+- `list`: the newest entries in order, `limit` default 50, max 200.
+- `search`: entries matching every whitespace-separated term in `query`, case-insensitive substring.
+- `claim`: record a claim on `subject` for `ttl_minutes` (default 30, max 1440) so two workers do not take the same work. The result lists the claims other siblings already hold on that subject as `conflicts` (`conflict: true` when non-empty). Claims are advisory: a claim announces intent and reports conflicts, it does not lock the subject. The receipt is taken under the board lock as the claim is recorded, so two siblings claiming the same subject at the same moment serialize: the first reports no conflict and the second reports the first.
+
+Entries are addressed as `G<n>`, where `n` is the 1-based board line number; numbers are never reused, including after the oldest entries are trimmed at 1000. The board for a batch lives at `<home>/delegation-boards/<batch>.jsonl`, where `<home>` is the dispatching session's profile home pinned on every child at batch construction, so all children of the batch share one board even when a child runs under a routed profile. Active claims live in a separate bounded `<batch>.claims.json` register next to the board, so trimming old history never drops a live claim; the newest claim by an author on a subject supersedes earlier ones even when its TTL is shorter, and a claim is active while it is inside its TTL, so an expired claim never blocks a later worker.
+
+```text
+delegate_board(action="claim", subject="audit tools/registry.py", ttl_minutes=20)
+delegate_board(action="post", kind="finding", text="registry _TOOL_MODULES loads every tools/*.py")
+delegate_board(action="search", query="registry toolset")
+```
+
 ## Max Iterations
 
 Subagents have **no iteration limit by default**, exactly like the main agent's `agent.max_turns`: a child runs until its task is done. A finite default (250, 50 before that) cut long delegated work off mid-task. A child that stops making progress is still caught by the [inactivity guards](#child-timeout) (the heartbeat staleness monitor, and `child_timeout_seconds` when you opt in), so an unlimited budget never means a child can hang forever.
@@ -857,6 +876,7 @@ delegation:
   # worktree_isolation: false               # Give each child its own git worktree (see Worktree Isolation above)
   # max_spawn_depth: 1                      # Tree depth (floor 1, no ceiling, default 1 = flat). Raise to 2 to allow orchestrator children to spawn leaves; 3+ for deeper trees.
   # orchestrator_enabled: true              # Disable to force all children to leaf role.
+  # shared_board: false                     # Opt in to the shared delegate_board context board for batch children
   # resumable_ttl_hours: 48                 # How long a stopped child stays continuable after a restart, worktree kept
   # max_resumable: 32                       # Resumable children per profile whose worktree is kept (oldest unpinned first)
   # auto_resume: false                      # Opt-in: the gateway resumes limit/restart-stopped children itself (spends tokens unattended)

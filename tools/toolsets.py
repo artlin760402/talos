@@ -171,6 +171,13 @@ TOOLSETS = {
     "clarify": _ts("Ask the user clarifying questions (multiple-choice or open-ended)", ["clarify"]),
     "code_execution": _ts("Run Python scripts that call tools programmatically (reduces LLM round trips)", ["execute_code"]),
     "delegation": _ts("Spawn subagents with isolated context for complex subtasks", ["delegate_task"]),
+    # Opt-in (delegation.shared_board, default false) and granted to delegate_task children only
+    # (agent/subagents/toolsets.py); never a platform toolset, a user toggle, or picked by a
+    # wildcard/implicit all-tools selection. The handler refuses sessions outside a delegation batch.
+    "delegation_board": _ts(
+        "Shared context board for the sibling children of one delegate_task batch (children only)",
+        ["delegate_board"],
+    ),
     "kanban": _ts(
         "Kanban multi-agent coordination — only active when the agent is spawned by "
         "the kanban dispatcher (HERMES_KANBAN_TASK env set). The dispatcher runs "
@@ -253,6 +260,11 @@ RETIRED_CORE_BUNDLES = {"hermes-weixin": _bundle("Weixin toolset (retired; Weixi
 
 # Toolset -> the session platforms it exists for, from the specs that carry ``platforms``.
 TOOLSET_SESSION_PLATFORMS = {name: spec["platforms"] for name, spec in TOOLSETS.items() if "platforms" in spec}
+
+# Toolsets that only a delegate_task child holds. The child toolset resolver grants them explicitly
+# (agent/subagents/toolsets.py); no other selection may expose them — not "all"/"*", not an implicit
+# all-tools selection (no enabled list), and not naming the toolset outside delegated child context.
+CHILD_ONLY_TOOLSETS = frozenset({"delegation_board"})
 
 # Captured before create_custom_toolset() can add user-named tools: shared metrics may export only
 # these names, so a plugin, MCP server or custom toolset name never leaves the machine.
@@ -422,11 +434,12 @@ def resolve_toolset(name: str, visited: set[str] | None = None, *, include_regis
         visited = set()
 
     # "all"/"*" span every toolset so new toolsets are included automatically, except the ones a
-    # session platform gates: a profile gets those only when its config names them.
+    # session platform gates (a profile gets those only when its config names them) and child-only
+    # toolsets (a delegate child gets them only when the child resolver names them explicitly).
     if name in {"all", "*"}:
         all_tools: set[str] = set()
         for toolset_name in get_toolset_names():
-            if toolset_name not in TOOLSET_SESSION_PLATFORMS:
+            if toolset_name not in TOOLSET_SESSION_PLATFORMS and toolset_name not in CHILD_ONLY_TOOLSETS:
                 all_tools.update(resolve_toolset(toolset_name, visited.copy(), include_registry=include_registry))
         return sorted(all_tools)
 
@@ -682,7 +695,7 @@ def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets:
         _apply_toolset_selection(tools, enabled, quiet_mode, disable=False)
     else:
         for ts_name in get_all_toolsets():
-            if ts_name not in TOOLSET_SESSION_PLATFORMS:
+            if ts_name not in TOOLSET_SESSION_PLATFORMS and ts_name not in CHILD_ONLY_TOOLSETS:
                 tools.update(resolve_toolset(ts_name))
     # Disabled toolsets are always subtracted LAST, so a tool in a disabled
     # toolset is stripped even when a composite (hermes-cli) re-enables it.
@@ -690,6 +703,12 @@ def _select_tool_names(enabled_toolsets: Optional[list[str]], disabled_toolsets:
     # disabled toolset are strictly stripped out. See issue #17309.
     if disabled_toolsets:
         _apply_toolset_selection(tools, disabled_toolsets, quiet_mode, disable=True)
+    # Child-only toolsets are granted to delegate_task children explicitly by the child resolver
+    # (agent/subagents/toolsets.py). A session outside a delegated child context never selects
+    # them, even when its toolset list names one (a parent config or a wildcard expansion).
+    if not _is_delegated_child_context():
+        for ts_name in CHILD_ONLY_TOOLSETS:
+            tools.difference_update(resolve_toolset(ts_name))
     return tools
 
 
@@ -757,8 +776,9 @@ _DEFAULT_OFF_TOOLSETS = {"spotify", "discord", "discord_admin", "video", "video_
 # Configurable for resolution (saved lists, platform bundles) but never offered to users as a toggle:
 # ``context_engine`` carries the tools of the engine chosen in ``context.engine`` and is on whenever a
 # plugin engine is (see _get_platform_tools); ``discord``/``discord_admin`` serve the Discord adapter's
-# own sessions. ``hermes tools``, the dashboard/Desktop toolset list and enable/disable leave them out.
-UNLISTED_TOOLSETS = frozenset({"context_engine", "discord", "discord_admin"})
+# own sessions; ``delegation_board`` is granted to delegate_task children only. ``hermes tools``, the
+# dashboard/Desktop toolset list and enable/disable leave them out.
+UNLISTED_TOOLSETS = frozenset({"context_engine", "discord", "discord_admin", "delegation_board"})
 
 
 def _xai_credentials_present() -> bool:
