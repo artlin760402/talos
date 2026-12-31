@@ -19,7 +19,7 @@ from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 from agent.compaction.policy import MESSAGE_COUNT_LIMIT
 from agent.error_classifier_missing_model import _MODEL_NOT_FOUND_MATCHERS
 from agent.google_quota_errors import google_quota_wall
-from agent.provider_error_resets import body_reset, names_spent_minute_window
+from agent.provider_error_resets import body_reset, is_miscoded_token_throttle, names_spent_minute_window
 from agent.retry_utils import (
     _from_cause_chain, _status_of, in_flight_credit_hold, parse_retry_after_seconds, provider_error_source, reset_delay_from_message,
     reset_envelope, unwrap_error_list, zero_model_allowance,
@@ -1433,7 +1433,7 @@ def _throttle_behind_auth_status(c: _Ctx) -> Optional[Verdict]:
 
 def _status_429(c: _Ctx) -> Verdict:
     # A structured wall code is decisive (LiteLLM's ``terminal_quota_exhausted``); _by_error_code never sees a 429's.
-    if c.code in _BILLING_ERROR_CODES or c.code in _DETAIL_WALL_CODES.values():
+    if (c.code in _BILLING_ERROR_CODES or c.code in _DETAIL_WALL_CODES.values()) and not is_miscoded_token_throttle(c.code, c.msg):
         return _ERROR_CODE_VERDICTS[c.code]
     if wall := google_quota_wall(_error_payload(c.body), c.msg):
         return _v(_R(wall[0]), retryable=False, **_ROTATE_FALLBACK, error_context=wall[1])
