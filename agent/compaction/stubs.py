@@ -23,6 +23,7 @@ import logging
 import re
 from dataclasses import dataclass
 from functools import cache
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
 from agent.compaction.host_views import prompt_cache_event
@@ -505,6 +506,74 @@ def keep_frozen_rows(
     return out, restored
 
 
+def _instruction_read_payload(content: Any) -> dict:
+    if not isinstance(content, str):
+        return {}
+    try:
+        # Native hints can follow the JSON result. Do not treat them as file contents.
+        result, _ = json.JSONDecoder().raw_decode(content.lstrip())
+    except ValueError:
+        return {}
+    if not isinstance(result, dict) or result.get("success") is False or any(
+        result.get(flag) for flag in ("error", "not_found", "is_binary", "is_image", "is_directory")
+    ):
+        return {}
+    body = result.get("content")
+    return result if result.get("content_returned") is not False and isinstance(body, str) and body.strip() else {}
+
+
+def _instruction_read_key(arguments: Any, content: Any, index: int) -> tuple | None:
+    """Group only reads known to address the same backend file and range."""
+    from agent.subdirectory_hints import _HINT_FILENAMES
+
+    args = _json_dict(arguments)
+    path = args.get("path")
+    if not isinstance(path, str) or not path:
+        return None
+    lexical = PureWindowsPath(path) if PureWindowsPath(path).drive else PurePosixPath(path)
+    if lexical.name not in _HINT_FILENAMES or not (result := _instruction_read_payload(content)):
+        return None
+    offset, limit = args.get("offset", 1), args.get("limit")
+    if type(offset) is not int or offset == 0 or (limit is not None and (type(limit) is not int or limit < 1)):
+        return None
+    partial = bool(result.get("truncated") or result.get("truncated_lines"))
+    # Cwd, truncation and EOF-relative offsets can change what the same request returns.
+    independent = not lexical.is_absolute() or partial or offset < 0
+    return (path, offset, limit, partial, index if independent else None)
+
+
+def _retain_instruction_reads(messages: list[dict], pruned: list[dict]) -> int:
+    """Restore the last delivered read per source/range before accounting or archiving."""
+    pending: dict = {}
+    latest: dict = {}
+    field = _cc()._tc_get
+    for index, message in enumerate(messages):
+        if message.get("role") == "assistant":
+            pending = {}
+            duplicate_ids = set()
+            for call in message.get("tool_calls") or []:
+                call_id = field(call, "id")
+                if call_id in pending:
+                    duplicate_ids.add(call_id)
+                pending[call_id] = field(call, "function") or {}
+            for call_id in duplicate_ids:
+                pending.pop(call_id)
+        elif message.get("role") == "tool":
+            function = pending.pop(message.get("tool_call_id"), {})
+            if field(function, "name") == "read_file":
+                key = _instruction_read_key(field(function, "arguments"), message.get("content"), index)
+                if key is not None:
+                    latest[key] = index
+        else:
+            pending = {}
+    restored = 0
+    for index in latest.values():
+        if pruned[index] != messages[index]:
+            pruned[index] = messages[index].copy()
+            restored += 1
+    return restored
+
+
 def _keep_running_turn(
     messages: list[dict[str, Any]], pruned: list[dict[str, Any]], turn_start: int | None,
 ) -> tuple[list[dict[str, Any]], int] | None:
@@ -676,7 +745,8 @@ class ProactivePruneMixin:
         image-bearing tool results, except a pending round that fits the hard share (#92699). Only pass (2)'s floor is
         raised by ``proactive_prune_min_result_chars``; passes (1) and (3) keep their own fixed floors. The
         recent-tail protection applies to passes (2) and (3); pass (1) is tail-agnostic by design because
-        dedup is lossless.
+        dedup is lossless. The cost-only path retains the last delivered native instruction-file reads
+        before checking reclaim and writing archives; full compaction can still demote them.
         """
         # The cold path needs no trigger: an already-expired cache has no prefix left to break.
         if not (cold_cache or self.would_proactively_prune(current_tokens)):
@@ -712,7 +782,8 @@ class ProactivePruneMixin:
         pruned_msgs, restored = kept
         # Signed thinking / encrypted reasoning replays against the turn's prefix as the model saw it.
         pruned_msgs, restored_signed = keep_frozen_rows(messages, pruned_msgs, signed_replay_span(messages))
-        pruned_count = max(0, pruned_count - restored - restored_signed)
+        restored_instructions = _retain_instruction_reads(messages, pruned_msgs)
+        pruned_count = max(0, pruned_count - restored - restored_signed - restored_instructions)
         if not pruned_count:
             # No-op contract: return the INPUT object so callers can gate on `result is not input`.
             self._warn_reclamation_no_op("prune:nothing_eligible", current_tokens)
