@@ -8,6 +8,8 @@ import unicodedata
 from collections.abc import Callable
 from itertools import count
 
+from hermes_platform.resolver import locate_command
+
 # Approval-prompt display integrity: the copy a human approves must show everything that will run.
 # Code points that render as nothing or as a line break become visible escapes: every control,
 # format, private-use, unassigned and surrogate code point (category C*, except tab/newline), line
@@ -221,11 +223,75 @@ def _scan(text: str, i: int, closer: str, depth: int) -> tuple[int, list[tuple[i
     return -1, separators, substitutions
 
 
+# ``API_KEY= rm -rf x`` runs ``rm`` with an empty variable, but the masking rules take the next word for the value
+# and hid it (#179755). Writing the value out as ``''`` keeps the word, when it is certain to be a program.
+_EMPTY_ASSIGNMENT_GATE_RE = re.compile(r"(?<!\w)[A-Za-z_]\w*=\s")
+_ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=(.*)", re.DOTALL)
+_SHELL_TOKEN_RE = re.compile(
+    r"(?P<comment>(?<![^\s;|&()`])#[^\n]*)|(?P<heredoc><<)|(?P<end>[;|&()`\n])|(?P<blank>[ \t\r]+|\\\n)"
+    r"|(?P<word>(?:\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|<(?!<)|[^\s;|&()`'\"\\<])++)", re.DOTALL)
+_NEXT_WORD_RE = re.compile(r"\s*([^\s;|&()`]*)")
+_BEFORE_A_COMMAND = frozenset({"env", "sudo", "time", "nohup", "exec", "command", "if", "then", "else", "elif",
+                               "while", "until", "do", "{", "!"})
+# Programs a card names even where this machine has none (a container, another host, Windows).
+_COMMON_PROGRAMS = frozenset("""
+    . apk apt apt-get bash brew bun cargo cat cd chmod chown cmake command cp curl dd deno dnf docker docker-compose
+    echo env eval exec export find gh git go gradle helm java kill kubectl ln ls make mkdir mv mvn mysql nc node nohup
+    npm npx perl php pip pip3 pkill pnpm podman poetry powershell printf psql pwsh pytest python python3 rm rmdir rsync
+    ruby scp sed sh source ssh sudo systemctl tar tee terraform test time touch truncate uv uvx wget xargs yarn zsh
+""".split())
+
+
+_SCRIPT_NAME_RE = re.compile(r"[\w.+-]+\.(?:sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|php|ps1|bat|cmd|exe)")
+
+
+def _names_a_program(word: str, looks_like_key: Callable[[str], bool]) -> bool:
+    """Whether *word* is a known program, or a path to one or to a script. Anything else may be a secret typed
+    after ``NAME= ``: base64 can look like a path, too."""
+    if re.fullmatch(r"[\w.+-]+", word):
+        return word in _COMMON_PROGRAMS or bool(locate_command(word).command)
+    name = word.rpartition("/")[2]
+    return (re.fullmatch(r"(?:~|\.{1,2}|/[\w.+-]+)(?:/[\w.+-]+)+", word) is not None
+            and (name in _COMMON_PROGRAMS or _SCRIPT_NAME_RE.fullmatch(name) is not None
+                 or bool(locate_command(word).command))
+            and not any(looks_like_key(part) for part in re.split(r"[/._-]", word)))
+
+
+def write_out_empty_variables(command: str, looks_like_key: Callable[[str], bool]) -> str:
+    """*command* with ``''`` as the value of each empty variable that stands before a program, where the shell
+    reads both. Quoted text and everything from the first here-document on stay as they are."""
+    if not _EMPTY_ASSIGNMENT_GATE_RE.search(command):
+        return command
+    empty_ends: list[int] = []
+    waiting: list[int] = []  # empty variables whose program has not been read yet
+    starts_command, pos = True, 0
+    while (token := _SHELL_TOKEN_RE.match(command, pos)) and token.lastgroup != "heredoc":
+        text, pos = token.group(), token.end()
+        if token.lastgroup == "end":
+            following = _NEXT_WORD_RE.match(command, pos) if waiting and text == "\n" else None
+            if following and _names_a_program(following.group(1), looks_like_key):
+                empty_ends += waiting
+            before = command[pos - 2:pos - 1]
+            subshell = text == "(" and (before in ("$", "<", ">") or starts_command and before in ("", *" \t\n;|&("))
+            starts_command, waiting = subshell or text in ";|&\n", []
+        elif token.lastgroup == "word":
+            assignment = _ASSIGNMENT_RE.fullmatch(text)
+            if assignment and not assignment.group(1):
+                waiting.append(pos)
+            else:
+                if waiting and starts_command and _names_a_program(text, looks_like_key):
+                    empty_ends += waiting
+                waiting = []
+            starts_command = starts_command and bool(assignment or text in _BEFORE_A_COMMAND or text.startswith("-"))
+    return "''".join(command[a:b] for a, b in zip([0, *empty_ends], [*empty_ends, len(command)], strict=True))
+
+
 def redact_shell_text(text: str, redact: Callable[[str], str]) -> str:
     """*redact* applied to a shell command without losing its separators or substitutions. A command that
     would take too long piece by piece is masked whole, as plain text is."""
-    from agent.redact import _redact_exact_values
+    from agent.redact import _looks_like_opaque_credential, _redact_exact_values
     text = _redact_exact_values(text)  # a registered value may itself hold a separator
+    text = write_out_empty_variables(text, _looks_like_opaque_credential)
     # Only we write the mark: the same text in the command gets a name of that length the command does not use.
     taken = set(re.findall(r"\$\{HERMES_(\d+)_", text))
     own = next(name for n in count() if (name := f"{n:03}") not in taken)

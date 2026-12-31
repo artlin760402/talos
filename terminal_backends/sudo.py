@@ -225,7 +225,7 @@ def _prompt_for_sudo_password(timeout_seconds: int = 45, *, command: str = "") -
     Windows) with echo disabled. Human wait time is excluded from tool deadlines (``human_wait_window``)."""
     from approval.human_input_hooks import human_input_request
     # The password never reaches the hook; only how the prompt ended.
-    with human_input_request("sudo", prompt=command) as human:
+    with human_input_request("sudo", prompt=command, is_command=True) as human:
         from tools.terminal_tool import _get_sudo_password_callback
         _sudo_cb = _get_sudo_password_callback()
         if _sudo_cb is not None:
