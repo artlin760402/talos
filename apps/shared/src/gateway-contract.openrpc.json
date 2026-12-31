@@ -26952,6 +26952,18 @@
             ],
             "default": null,
             "title": "Last Stop Reason"
+          },
+          "schedule": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Schedule"
           }
         },
         "required": [
