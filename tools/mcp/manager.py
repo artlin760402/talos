@@ -255,12 +255,17 @@ def _resolve_server_lazy(name: str, config: dict) -> bool:
 
 
 def _note_connect_failure(name: str, exc: BaseException, config: Optional[Mapping[str, Any]] = None) -> str:
-    """Record a failed connect of *config* (under ``_lock``): error text for status, cooldown stamp."""
+    """Record a failed connect of *config* (under ``_lock``): error text and class for status, cooldown stamp."""
+    from hermes_cli.observability.shared_metrics_fields import tagged_failure_class  # health: allow PLC0415 -- metrics modules load only once a connect fails
     message = _errors._format_connect_error(exc)
+    failure_class = tagged_failure_class(exc)
     with _store.lock:
         key = _server_key(name)
         _store.connecting.discard(key)
+        _store.clear_connect_error(key)
         _store.connect_errors[key] = message
+        if failure_class:
+            _store.connect_error_classes[key] = failure_class
         _record_connect_failure(name, next((node.retry_after for node in _errors._iter_exception_nodes(exc)
                                             if isinstance(node, _errors.McpRateLimitedError)), None), config)
     return message
@@ -285,7 +290,7 @@ def _note_connect_success(name: str) -> None:
     with _store.lock:
         key = _server_key(name)
         _store.connecting.discard(key)
-        _store.connect_errors.pop(key, None)
+        _store.clear_connect_error(key)
         _clear_connect_failure(name)
 
 
@@ -327,7 +332,7 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
                 or key in _store.connecting):
             return False
         _store.connecting.add(key)
-        _store.connect_errors.pop(key, None)
+        _store.clear_connect_error(key)
     logger.info("MCP server '%s': lazy start on first use", server_name)
     _loop._ensure_mcp_loop()
     connect_timeout = config.get("connect_timeout", _models._DEFAULT_CONNECT_TIMEOUT)
@@ -410,7 +415,7 @@ async def _discover_and_register_server(name: str, config: dict) -> list[str]:
     with _store.lock:
         key = _server_key(name)
         _store.connecting.discard(key)
-        _store.connect_errors.pop(key, None)
+        _store.clear_connect_error(key)
     _adopt_server(name, server)
     registered_names = _registration._register_server_tools(name, server, config)
     server._registered_tool_names = list(registered_names)
@@ -437,7 +442,7 @@ def _select_new_servers(servers: dict[str, dict]) -> dict[str, dict]:
         for srv_name in new_servers:
             _store.connecting.add(keys[srv_name])
             _store.scope_keys[keys[srv_name]] = current_scope
-            _store.connect_errors.pop(keys[srv_name], None)
+            _store.clear_connect_error(keys[srv_name])
         for srv_name, srv_cfg in servers.items():
             own_key = _server_key(srv_name, current_scope, current=False)
             if _parse_boolish(srv_cfg.get("supports_parallel_tool_calls", False), default=False):
@@ -490,8 +495,8 @@ def _register_lazy_from_cache(new_servers: dict[str, dict]) -> tuple[dict[str, d
     return eager_servers, lazy_registered, lazy_server_count
 
 
-async def _discover_all(new_servers: dict[str, dict]) -> None:
-    """Connect every candidate concurrently; record per-server outcome.
+async def _discover_all(new_servers: dict[str, dict], recorded: set[str]) -> None:
+    """Connect every candidate concurrently; record per-server outcome and add its name to *recorded*.
 
     Concurrency is bounded: every stdio server spawns child processes, so an
     unbounded gather turns a config with many servers into a simultaneous
@@ -515,23 +520,20 @@ async def _discover_all(new_servers: dict[str, dict]) -> None:
     semaphore = asyncio.Semaphore(cap) if cap > 0 else None
 
     async def _connect_bounded(name: str, cfg: dict):
-        if semaphore is None:
-            return await _discover_and_register_server(name, cfg)
-        async with semaphore:
-            return await _discover_and_register_server(name, cfg)
-
-    results = await asyncio.gather(
-        *(_connect_bounded(name, cfg) for name, cfg in new_servers.items()),
-        return_exceptions=True)
-    for name, result in zip(new_servers, results):
+        async with semaphore or contextlib.nullcontext():
+            [result] = await asyncio.gather(_discover_and_register_server(name, cfg), return_exceptions=True)
+        # Record now, not after the slowest server: a pass timeout must not replace this outcome.
+        recorded.add(name)
         if isinstance(result, BaseException):
-            command = new_servers.get(name, {}).get("command")
-            message = _note_connect_failure(name, result, new_servers.get(name))
+            command = cfg.get("command")
+            message = _note_connect_failure(name, result, cfg)
             logger.warning("Failed to connect to MCP server '%s'%s: %s%s",
                            name, f" (command={command})" if command else "", message,
                            _stderr_tail_note(name))
         else:
             _note_connect_success(name)
+
+    await asyncio.gather(*(_connect_bounded(name, cfg) for name, cfg in new_servers.items()))
 
 
 def _run_discovery_pass(new_servers: dict[str, dict]) -> None:
@@ -541,17 +543,19 @@ def _run_discovery_pass(new_servers: dict[str, dict]) -> None:
     _was_interrupted = _is_interrupted()
     if _was_interrupted:
         _set_interrupt(False)
+    recorded: set[str] = set()
     try:
         if mcp_startup.discovery_stopped():  # after the clear: a later stop finds the wait below
             raise InterruptedError("this discovery was stopped before it connected")
         cap = _discovery_connect_concurrency() or len(new_servers) or 1
         waves = max(1, -(-len(new_servers) // cap))
         timeout = min(120 * waves, _models._MCP_DISCOVERY_PASS_MAX_SEC)
-        _loop._run_on_mcp_loop(lambda: _discover_all(new_servers), timeout=timeout)
+        _loop._run_on_mcp_loop(lambda: _discover_all(new_servers, recorded), timeout=timeout)
     except (TimeoutError, InterruptedError) as _e:
         how = "timed out" if isinstance(_e, TimeoutError) else "interrupted"
         with _store.lock:
-            stale = [n for n in new_servers if _server_key(n) in _store.connecting]
+            # A recorded server that is connecting again belongs to a newer attempt.
+            stale = [n for n in new_servers if n not in recorded and _server_key(n) in _store.connecting]
             if stale and mcp_startup.discovery_stopped():  # not a failure: no error, no retry cooldown
                 for _sn in stale:
                     _store.connecting.discard(_server_key(_sn))
@@ -887,7 +891,8 @@ def get_mcp_status(
     include_icons: bool = False,
 ) -> list[dict]:
     """Per-server status dicts for banner/TUI: name, transport, tools, connected, disabled,
-    status (connected / disabled / connecting / failed / lazy / configured) and error for failed.
+    status (connected / disabled / connecting / failed / lazy / configured) and error for failed,
+    plus failure_class when the raise site tagged one.
     Reads cached runtime state only; never connects.
 
     ``include_icons`` is opt-in: advertised ``icon_url`` / ``icon_url_dark`` rows inflate a
@@ -911,7 +916,8 @@ def get_mcp_status(
 
         active_servers = {_key_name(k): s for k, s in _store.servers.items() if visible(k)}
         connecting = {_key_name(k) for k in _store.connecting if visible(k)}
-        connect_errors = {_key_name(k): e for k, e in _store.connect_errors.items() if visible(k)}
+        connect_errors = {_key_name(k): (e, _store.connect_error_classes.get(k))
+                          for k, e in _store.connect_errors.items() if visible(k)}
         lazy_tools = {_key_name(k): len(v) for k, v in _store.lazy_tool_names.items()
                       if include_runtime and _key_visible_in_scope(k, current_scope)
                       and k in _store.lazy_configs}
@@ -938,7 +944,9 @@ def get_mcp_status(
                 # schema (see tools/mcp/listing_guard.py); agent.log has the reasons.
                 entry["dropped_tools"] = sorted(server._dropped_tools)
         elif status == "failed" and name in connect_errors:
-            entry["error"] = connect_errors[name]
+            entry["error"], failure_class = connect_errors[name]
+            if failure_class:
+                entry["failure_class"] = failure_class
         elif status == "lazy":
             entry["tools"] = lazy_tools[name]
         if include_icons and enabled and server is not None:
