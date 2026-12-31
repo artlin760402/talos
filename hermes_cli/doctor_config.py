@@ -168,6 +168,96 @@ def _check_mcp_security(should_fix: bool, f: Finding) -> None:
         check_ok("No suspicious MCP stdio commands")
 
 
+# Curated base of provider env-var names the gateway reads from ~/.hermes/.env at startup.
+# A key set in the user's interactive shell but never written to .env is invisible to the
+# gateway (launchd / systemd units do not inherit the shell env), so the next chat call returns
+# 401 -- the failure mode in #36915. This tuple is the seed for
+# _dotenv_required_provider_keys(), which unions it with the *_API_KEY names declared in
+# hermes_cli.auth.PROVIDER_REGISTRY so first-party providers added there are covered
+# without editing this list. It is kept as an explicit base (and to retain names the
+# registry filter drops: GOOGLE_API_KEY / GEMINI_API_KEY and the non-*_API_KEY
+# ANTHROPIC_TOKEN / HF_TOKEN). Not covered: providers a user defines only in config via
+# providers.*.key_env -- those live in config.yaml, not the registry.
+_DOTENV_REQUIRED_PROVIDER_KEYS: tuple[str, ...] = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_TOKEN",
+    "GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "OPENCODE_ZEN_API_KEY",
+    "OPENCODE_GO_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GLM_API_KEY",
+    "ZAI_API_KEY",
+    "Z_AI_API_KEY",
+    "KIMI_API_KEY",
+    "KIMI_CN_API_KEY",
+    "MINIMAX_API_KEY",
+    "MINIMAX_CN_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "KILOCODE_API_KEY",
+    "GMI_API_KEY",
+    "ARCEEAI_API_KEY",
+    "STEPFUN_API_KEY",
+    "HF_TOKEN",
+    "AI_GATEWAY_API_KEY",
+    "NVIDIA_API_KEY",
+    "XIAOMI_API_KEY",
+    "TOKENHUB_API_KEY",
+)
+
+
+def _dotenv_required_provider_keys() -> tuple[str, ...]:
+    """Return the provider API-key env-var names to check for shell/.env drift.
+
+    Derived from hermes_cli.auth.PROVIDER_REGISTRY so first-party providers are
+    covered without maintaining a parallel list: the *_API_KEY names declared by
+    each provider are unioned with the curated
+    _DOTENV_REQUIRED_PROVIDER_KEYS base.  The *_API_KEY suffix filter keeps the
+    derivation to provider credentials and excludes shared git/OAuth tokens
+    (GITHUB_TOKEN, GH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN) that are commonly exported
+    in the shell for unrelated reasons; the curated base still carries the
+    non-suffixed provider keys (ANTHROPIC_TOKEN, HF_TOKEN).  Falls back to the
+    curated base alone if the registry import fails.
+    """
+    keys = set(_DOTENV_REQUIRED_PROVIDER_KEYS)
+    with warn_on_error(""):
+        from hermes_cli.auth import PROVIDER_REGISTRY
+        for provider in PROVIDER_REGISTRY.values():
+            for name in getattr(provider, "api_key_env_vars", ()):
+                if name.endswith("_API_KEY"):
+                    keys.add(name)
+    return tuple(sorted(keys))
+
+
+def _shell_env_dotenv_mismatches() -> list[str]:
+    """Return provider env vars set in the shell but missing from ~/.hermes/.env.
+
+    The gateway (launchd / systemd unit) does not inherit the user's
+    interactive shell env; it reads ~/.hermes/.env instead.  A key
+    exported in the shell but never written to .env is invisible to the
+    gateway and produces HTTP 401 on the first chat call after /model
+    switches providers (the symptom in #36915).
+
+    Returns a list of env var names where the shell value is non-empty but
+    the .env file has no non-empty value for the same name.
+    """
+    from hermes_cli.config import load_env
+    dotenv_vars = None
+    with warn_on_error(""):
+        dotenv_vars = load_env()
+    if not isinstance(dotenv_vars, dict):
+        return []
+    mismatches: list[str] = []
+    for name in _dotenv_required_provider_keys():
+        if not os.environ.get(name, "").strip():
+            continue
+        if not str(dotenv_vars.get(name, "") or "").strip():
+            mismatches.append(name)
+    return mismatches
+
+
 @doctor_check()
 def _check_env_file(should_fix: bool, f: Finding) -> None:
     """Managed scope plus ~/.hermes/.env presence and provider credentials."""
@@ -198,6 +288,27 @@ def _check_env_file(should_fix: bool, f: Finding) -> None:
         else:
             check_info("Run 'hermes setup' to create one")
             f.issues.append("Run 'hermes setup' to create .env")
+
+    # Surface provider keys set in the user's interactive shell but missing from .env.  The
+    # gateway process (launchd / systemd) does not inherit shell env, so a key only in the
+    # shell is invisible to the gateway and produces HTTP 401 on the first chat call after a
+    # /model switch.  See #36915.  Fires regardless of whether .env exists; if it doesn't,
+    # every shell-set provider key is a mismatch.
+    mismatches = _shell_env_dotenv_mismatches()
+    if mismatches:
+        shown = ", ".join(mismatches[:5])
+        extra = f" (+{len(mismatches) - 5} more)" if len(mismatches) > 5 else ""
+        check_warn(
+            f"{len(mismatches)} provider key(s) set in shell but missing from .env: {shown}{extra}",
+            "(the gateway process won't see these keys)",
+        )
+        f.issues.append(
+            "Provider API keys are set in your shell but not in "
+            f"{_DHH}/.env.  The gateway (launchd / systemd) reads .env, "
+            "not the shell env, so it will return HTTP 401 on chat calls.  "
+            "Run 'hermes setup' to write the missing keys to .env, or "
+            "append them manually."
+        )
 
 
 def _known_provider_ids(cfg: dict) -> tuple[set, list, Optional[Callable[..., Any]], Optional[Callable[..., Any]], Optional[Callable[..., Any]]]:
