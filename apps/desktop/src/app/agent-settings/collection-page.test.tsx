@@ -36,12 +36,13 @@ const { envApi, request, toolsetsState } = vi.hoisted(() => ({
   toolsetsState: { configured: false, visible: false }
 }))
 
+const configValues = new Map<string, unknown>()
 const saveFields = vi.fn(async (_writes: { key: string; value: unknown }[]) => ({}))
 
 vi.mock('./use-config-field-save', () => ({
   useConfigFieldSave: () => ({
     config: { data: {} },
-    get: () => true,
+    get: (key: string) => configValues.get(key) ?? true,
     saveFields
   })
 }))
@@ -303,6 +304,38 @@ describe('collection page states', () => {
 
     await waitFor(() => expect(saveFields).toHaveBeenCalledTimes(2))
     expect(saveFields.mock.calls[1]?.[0]).toEqual([{ key: 'memory.memory_enabled', value: false }])
+  })
+
+  it.each([
+    { memory: true, user: true, on: ['Memory', 'USER.md'], off: [] },
+    { memory: false, user: true, on: ['USER.md'], off: ['Memory'] },
+    { memory: false, user: false, on: [], off: ['Memory', 'USER.md'] }
+  ])('groups the memory rows by state (memory $memory, USER.md $user)', ({ memory, user, on, off }) => {
+    configValues.set('memory.memory_enabled', memory)
+    configValues.set('memory.user_profile_enabled', user)
+
+    try {
+      render(
+        <MemoryRouter>
+          <MemoryCollection owner={owner} />
+        </MemoryRouter>
+      )
+
+      const rowsUnder = (title: string) => {
+        const section = screen.queryByRole('heading', { name: title })?.closest('section')
+
+        return section
+          ? within(section)
+              .getAllByRole('switch')
+              .map(control => control.getAttribute('aria-label'))
+          : []
+      }
+
+      expect(rowsUnder('On')).toEqual(on.map(name => `${name}: On`))
+      expect(rowsUnder('Off')).toEqual(off.map(name => `${name}: Off`))
+    } finally {
+      configValues.clear()
+    }
   })
 })
 
