@@ -82,6 +82,9 @@ interface SavedDraft {
   text: string
 }
 
+/** Placing a caret focuses the editor, and on a phone raises the keyboard: touch keeps it only if focused. */
+const canPlaceDraftCaret = (editor: HTMLElement) => !isTouchInteraction() || editor.contains(document.activeElement)
+
 const attachmentOccurrence = (attachment: ComposerAttachment) => attachment.occurrenceId ?? attachment.id
 
 const savedDraft = (text: string, attachments: ComposerAttachment[]): SavedDraft => ({
@@ -272,7 +275,12 @@ export function useComposerDraft({
 
           if (caretOffset !== null) {
             placeCaretAtOffset(editor, Math.min(caretOffset, composerPlainText(editor).length))
-          } else if (visibleRef.current && getActiveComposer('caret') === target && !isElementInHiddenPane(editor)) {
+          } else if (
+            visibleRef.current &&
+            getActiveComposer('caret') === target &&
+            !isElementInHiddenPane(editor) &&
+            canPlaceDraftCaret(editor)
+          ) {
             // Selection is document-global: a keep-alive composer in a hidden tab
             // may repaint when its background session updates, but moving its caret
             // here steals the selection from the visible composer without changing
@@ -540,13 +548,12 @@ export function useComposerDraft({
     if (editorRef.current) {
       renderComposerContents(editorRef.current, '')
 
-      // A caret placed inside a send tap focuses the editor, and on a phone
-      // raises the keyboard the user put away. Touch keeps it only if focused.
+      // Inside a send tap this must not bring back a keyboard the user put away.
       if (
         visibleRef.current &&
         getActiveComposer('caret') === target &&
         !isElementInHiddenPane(editorRef.current) &&
-        (!isTouchInteraction() || editorRef.current.contains(document.activeElement))
+        canPlaceDraftCaret(editorRef.current)
       ) {
         placeCaretEnd(editorRef.current)
       }
