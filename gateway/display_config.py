@@ -32,6 +32,13 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     # Delete tool-progress / "⏳ Working" bubbles after a SUCCESSFUL final response where deletion is
     # supported (Telegram); failed runs keep them as breadcrumbs.
     "cleanup_progress": False,
+    # Per-turn credit notices ("• Grant spent · $X top-up left" and usage-band
+    # warnings). On by default; per-message-cost platforms (SMS/iMessage) can opt
+    # down. Depletion / restored notices ignore this filter and always deliver
+    # when emitted. This is a render-layer per-platform refinement; the global
+    # display.credits_notices switch still gates emission upstream (off = nothing,
+    # including depleted). See should_show_credit_notice.
+    "show_credits": True,
     # Working-state text on text-rendering indicators (Slack assistant status): "full"/true = verb +
     # argument preview, "verb" = verb only (keeps paths out of shared channels), "off"/false = static.
     "live_status": "full",
@@ -43,11 +50,13 @@ _TIER_HIGH = {
     "tool_progress": "all", "show_reasoning": False, "tool_preview_length": 40,
     "streaming": None,  # follow global
     "interim_assistant_messages": True, "long_running_notifications": True, "busy_ack_detail": True,
+    "show_credits": True,
 }
 _TIER_MEDIUM = {**_TIER_HIGH, "tool_progress": "new"}
 _TIER_LOW = {
     **_TIER_HIGH, "tool_progress": "off", "streaming": False,
     "interim_assistant_messages": False, "long_running_notifications": False, "busy_ack_detail": False,
+    "show_credits": False,
 }
 _TIER_MINIMAL = {**_TIER_LOW, "tool_preview_length": 0}
 
@@ -140,6 +149,51 @@ def resolve_tool_progress(user_config: dict, platform_key: str, env_mode: str | 
     return resolve_display_setting(user_config, platform_key, "tool_progress"), False
 
 
+# Credit notices that always deliver regardless of show_credits: the agent stops
+# (or resumes) responding on these, so a muted platform still needs to know.
+_ALWAYS_DELIVER_CREDIT_KEYS = frozenset({"credits.depleted", "credits.restored"})
+
+
+def should_show_credit_notice(
+    user_config: dict,
+    platform_key: str,
+    notice_key: str,
+) -> bool:
+    """Whether a notice should be rendered for a platform, honoring show_credits.
+
+    The single gating decision shared by the gateway and CLI render paths:
+
+    * Non-credit notices (key not starting ``credits.``) are never gated.
+    * ``credits.depleted`` / ``credits.restored`` always deliver: the agent
+      stops or resumes responding on these, so even a muted platform needs them.
+    * Routine credit notices (grant-spent footer, usage-band warnings) follow the
+      resolved ``show_credits`` setting for the platform.
+
+    Precedence. This is a render-layer refinement, not the master switch. The
+    global ``display.credits_notices`` setting gates *emission* upstream in
+    ``AIAgent._emit_credits_notices`` (run_agent.py): when it is false, no credit
+    notice is emitted at all, including depleted/restored, and this filter never
+    runs. So "always deliver" above is relative to this filter (it never drops
+    depleted/restored); the global off-switch still wins because emission never
+    happens. The two are orthogonal layers, and this function deliberately does
+    not re-read ``credits_notices``.
+
+    Scope. This governs the gateway platform notice callback
+    (``gateway/run_turn_runner.py``) and the CLI REPL flush
+    (``hermes_cli/cli_stream_mixin.py``). It does NOT cover the TUI/desktop
+    notification path: local-viewer notices go through
+    ``gateway/run_turn_progress.py::_local_notice_callback_sync`` to the
+    ``notification.show`` WS event, so ``show_credits`` has no effect there.
+    Wiring that path is out of scope for this setting.
+    """
+    key = notice_key or ""
+    if not key.startswith("credits."):
+        return True
+    if key in _ALWAYS_DELIVER_CREDIT_KEYS:
+        return True
+    return bool(resolve_display_setting(user_config, platform_key, "show_credits", True))
+
+
 # --- Normalisation of YAML quirks (bare ``off`` → False in YAML 1.1, etc.) ---
 
 _TRUTHY = {"true", "1", "yes", "on"}
@@ -208,6 +262,7 @@ _NORMALISERS: dict[str, Any] = {
     "busy_steer_ack_enabled": _norm_bool,
     "thinking_progress": _norm_bool,
     "cleanup_progress": _norm_cleanup_progress,
+    "show_credits": _norm_bool,
     "live_status": _norm_tristate("full", "off", {"full", "verb", "off"}, extra_truthy={"all"}),
     "tool_progress_grouping": _norm_choice(("accumulate", "latest", "separate")),
     "reasoning_style": _norm_choice(("code", "blockquote", "subtext")),
