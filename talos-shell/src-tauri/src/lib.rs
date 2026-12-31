@@ -163,8 +163,16 @@ pub fn run() {
                 .title("Talos")
                 .inner_size(1400.0, 900.0)
                 .build()?;
+            // TALOS_DEMO_UI=1 loads the bundled sidebar-bridge demo page
+            // (ui/index.html) instead of the dashboard, to validate native
+            // child-webview layout sync on a real display.
+            let main_url = if std::env::var("TALOS_DEMO_UI").is_ok_and(|v| v == "1") {
+                WebviewUrl::App("index.html".into())
+            } else {
+                WebviewUrl::External(external.clone())
+            };
             window.add_child(
-                WebviewBuilder::new("main", WebviewUrl::External(external.clone())).auto_resize(),
+                WebviewBuilder::new("main", main_url).auto_resize(),
                 LogicalPosition::new(0.0, 0.0),
                 LogicalSize::new(1400.0, 900.0),
             )?;

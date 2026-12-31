@@ -1,10 +1,55 @@
-# Talos shell (Phase 2 skeleton)
+# Talos
+
+> The bronze giant guarded by the hundred-pace snake.
+
+## The Story
+
+In Greek myth, Hermes is the messenger of the gods — winged sandals, darting between Olympus and the mortal world, carrying words, guiding travelers. Nous Research's **Hermes Agent** inherits that name: an AI agent living on your computer, running errands, carrying messages, getting things done.
+
+But Hermes' desktop incarnation wears heavy armor — Electron. It carries an entire Chromium browser on its back: a ~1GB install, slow starts, hungry memory, and a sidebar shackled by the iframe sandbox, where cross-origin pages refuse to load and cannot be driven.
+
+So Talos was forged.
+
+In myth, **Talos** is the bronze giant crafted by Hephaestus, set by Zeus to guard the island of Crete, circling it three times a day, tireless. He is not a messenger. He is a guardian — solid, swift for his strength, doing one thing supremely well.
+
+Talos is the guardian shell of Hermes:
+
+- **Hermes thinks**: the Python backend, agent logic, and tool calls stay exactly as they are.
+- **Talos is the body**: a native Rust + Tauri shell replacing Electron. No bundled Chromium — the install drops from ~1GB to tens of megabytes.
+- **The sidebar uses native child webviews**, free of the iframe sandbox: Rust positions, resizes, and injects JavaScript directly. Any site can load, and any page can be driven.
+
+The messenger still flies. He just wears bronze now.
+
+## The Hundred-Pace Snake
+
+Talos' emblem is the **hundred-pace snake** (Deinagkistrodon), sacred to Taiwan's Paiwan and Rukai peoples — an ancestral spirit, guardian of the tribe, said to strike down any intruder within a hundred paces. Coiled and patient, its diamond-patterned scales are living armor. Like the bronze giant, it is a guardian, not an invader.
+
+A Greek bronze guardian, wearing the pattern of Taiwan's sacred snake. That is Talos.
+
+## Relationship to Hermes
+
+Talos derives from [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent) (MIT License) — a Rust reforging of its desktop experience:
+
+| | Hermes (upstream) | Talos |
+|---|---|---|
+| Agent backend | Python | Python (unchanged) |
+| Desktop shell | Electron + Chromium | Rust + Tauri (system webview) |
+| Sidebar | iframe (sandboxed) | Native child webview |
+| Install size | ~1GB AppImage | Tens of MB (goal) |
+| Platforms | Cross-platform | Linux/Ubuntu first |
+| Interface | GUI + TUI | GUI only |
+
+Talos is not a competitor to Hermes. It is another body for the same mind — Hermes' intelligence, Talos' armor.
+
+## Talos shell (this directory)
 
 Rust (Tauri v2) shell that replaces Electron. Option A: wrap the existing
 `web/` React dashboard, spawn the Python backend, and solve the sidebar
 iframe problem with a **native child webview** positioned by Rust.
+Linux/Ubuntu first, GUI only (no TUI). Packaging target: npm package with
+a platform binary (esbuild-style optionalDependencies), Linux x64 first.
 
-## Architecture
+### Architecture
 
 - Main window: native webview loading the dashboard
   (default `http://127.0.0.1:9119`, override `TALOS_DASHBOARD_URL`).
@@ -19,8 +64,13 @@ iframe problem with a **native child webview** positioned by Rust.
   - `close_sidebar`, `sidebar_eval { script }` — close / inject JS
     (drive_preview-style ops, no iframe postMessage).
   Requires Tauri's `unstable` feature for multi-webview (`add_child`).
+- Sidebar bridge demo: `ui/index.html` + `ui/sidebar-bridge.js`
+  (dependency-free vanilla JS) — main area, draggable divider, sidebar
+  box; syncs the child webview on drag (rAF-throttled) and window
+  resize (debounced), graceful no-op in a plain browser. Run the shell
+  with `TALOS_DEMO_UI=1` to load it instead of the dashboard.
 
-## Build / run (Linux)
+### Build / run (Linux)
 
 System deps (Ubuntu):
 
@@ -33,7 +83,8 @@ Rust via rustup, then:
 
 ```sh
 cd talos-shell/src-tauri
-cargo run            # dev run (needs a display)
+cargo run                      # dev run (needs a display)
+TALOS_DEMO_UI=1 cargo run      # sidebar bridge demo page
 cargo build --release
 ```
 
@@ -41,12 +92,18 @@ CI build definition is kept at `ci/talos-shell.yml` in this directory —
 move it to `.github/workflows/` to enable (workflow files need a
 credential with workflows permission to push).
 
-## Stubbed / not yet
+### Stubbed / not yet
 
-- Frontend does not call the sidebar commands yet (next slice: wire
-  `web/` sidebar layout to `open_sidebar`/`resize_sidebar`).
+- The real `web/` dashboard does not call the sidebar commands yet;
+  only the bundled demo page does (next slice: wire the dashboard
+  sidebar layout to `open_sidebar`/`resize_sidebar`).
 - No tray, global shortcuts, auto-update, deep links (Phase 4).
-- Icon is a placeholder solid-color PNG.
+- Icon: hundred-pace snake emblem (`src-tauri/icons/icon.png`).
 - Windows/macOS untested; Linux first.
 - Child-webview layout sync during drag-resize is the key risk to
   validate on a real display; headless CI only proves it compiles.
+
+## License
+
+MIT License. Original copyright © 2025 Nous Research; see [LICENSE](../LICENSE).
+Talos is an independent project, not affiliated with Nous Research. The Hermes name and trademarks belong to their respective owners.
