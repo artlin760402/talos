@@ -60,6 +60,7 @@ import {
   runTabPaneClose
 } from './pane-handlers'
 import { isTreePaneParked } from './parked-panes'
+import { takePlace } from './parked-places'
 import { FLOATING_PLACEMENT } from './renderer/floating-rect'
 import { resolveDisplayedGroupPanes, tabStripVisibleForZone } from './renderer/strip-visibility'
 import { showsInSheet } from './shows-in-sheet'
@@ -1325,6 +1326,7 @@ export function adoptContributedPanes(): void {
 
   for (const pane of anchorsFirst(missing, id => dataOf(id)?.dock?.pane)) {
     const landing =
+      ($userPlacedPanes.get().has(pane.id) && takePlace(next, pane.id)) ||
       resolveAdoptTarget(next, pane.id, dataOf, { defaultPlacement: 'right', have, mainPaneId: mainId })
 
     if (landing) {
