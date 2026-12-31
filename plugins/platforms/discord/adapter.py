@@ -653,7 +653,7 @@ from plugins.platforms.discord.standalone_rest import (
     attachment_warnings, forum_result, multipart as _multipart, post_paced as _post_paced,
     read_bytes_limited as _standalone_read_response_bytes_limited)
 from plugins.platforms.discord.adapter_opus import load_opus_codec
-from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message
+from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, bot_id_allowed, is_automated_message
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
 from plugins.platforms.discord.adapter_live_gates import DiscordLiveGatesMixin
 from plugins.platforms.discord.adapter_command_sync import DiscordCommandSyncMixin, app_command_scopes
@@ -1133,24 +1133,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return False, False
         if message.type not in {discord.MessageType.default, discord.MessageType.reply}:
             return False, False
-        self._refresh_live_gates()  # the bot branch never reaches _is_allowed_user's refresh
         role_authorized = False
         if is_automated_message(message):
-            allow_bots = self._get_allow_bots()
-            bot_tag_continuation = self._is_bot_tag_debounce_continuation(message)
-            if allow_bots == "none":
-                return False, False
-            if (
-                allow_bots == "mentions"
-                and not self._self_is_explicitly_mentioned(message)
-                and not bot_tag_continuation
-            ):
-                return False, False
-            if (
-                self._discord_bots_require_inline_mention()
-                and not self._self_is_raw_mentioned(message)
-                and not bot_tag_continuation
-            ):
+            if not self._admit_bot_sender(message):
                 return False, False
         else:
             msg_guild = getattr(message, "guild", None)
@@ -4261,10 +4246,6 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             and getattr(att, "waveform", None) is not None
         )
 
-    # ── per-adapter authorization gates ──────────────────────────────────
-    # Under multiplex_profiles os.environ is process-global (first-writer-wins), so raw os.getenv
-    # would leak profile A into B. Order: connect()-time env snapshot, config.extra, scoped env read.
-
     # ── per-adapter authorization gates (issue #72348) ─────────────────── Under gateway.multiplex_profiles
     # every Discord adapter must enforce ITS OWN profile's allow/deny lists. os.environ is process-global
     # and the YAML→env bridge is first-writer-wins, so raw os.getenv reads here would leak profile A's gates
@@ -4284,11 +4265,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return snap[name] or default
         return _scoped_gate_env(name, default)
 
-    def _gate_raw(self, extra_key: str, env_key: str, config=None):
-        """Resolve one gate value: env/snapshot first (legacy precedence), then extra; *config* = re-read extra."""
-        val = self._gate_env(env_key) if config is None else _scoped_gate_env(env_key)
-        if val:
-            return val
+    def _gate_raw(self, extra_key: str, env_key: str = "", config=None):
+        """Read a gate from the owning profile. Only legacy gates have an env override."""
+        if env_key:
+            val = self._gate_env(env_key) if config is None else _scoped_gate_env(env_key)
+            if val:
+                return val
         extra = getattr(getattr(self, "config", None) if config is None else config, "extra", None)
         if isinstance(extra, dict):
             return extra.get(extra_key)
@@ -4344,6 +4326,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         """Per-profile DISCORD_ALLOW_BOTS mode (none|mentions|all)."""
         raw = self._gate_raw("allow_bots", "DISCORD_ALLOW_BOTS")
         return str(raw or "none").lower().strip() or "none"
+
+    def _admit_bot_sender(self, message: Any) -> bool:
+        allowed = self.bot_sender_ids()
+        mode = self._get_allow_bots()
+        # Checking for a continuation re-arms its window. A revoked sender must never extend it.
+        if mode == "none" or not bot_id_allowed(message, allowed):
+            return False
+        if self._is_bot_tag_debounce_continuation(message):
+            return True
+        if mode == "mentions" and not self._self_is_explicitly_mentioned(message):
+            return False
+        return not self._discord_bots_require_inline_mention() or self._self_is_raw_mentioned(message)
 
     @staticmethod
     def _bot_tag_debounce_key(message: Any) -> str:
@@ -4494,8 +4488,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         limit = self._discord_history_backfill_limit()
         if limit <= 0:
             return ""
-        allow_bots_raw = self._get_allow_bots()
-        include_other_bots = allow_bots_raw != "none"
+        bot_ids = self.bot_sender_ids()
+        include_other_bots = self._get_allow_bots() != "none"
         # Narrow via cached last-self-message id (`after`) only if it predates the trigger; miss => full scan.
         channel_id = str(getattr(channel, "id", ""))
         _cached_id = self._last_self_message_id.get(channel_id)
@@ -4522,7 +4516,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return None
                 # DISCORD_ALLOW_BOTS: for history, "mentions" counts as "all" (context, not response).
                 is_bot_author = is_automated_message(msg)
-                if (is_bot_author and msg.author != self._client.user and not include_other_bots):
+                if is_bot_author and msg.author != self._client.user and (
+                    not include_other_bots or not bot_id_allowed(msg, bot_ids)
+                ):
                     return None
                 if not content and msg.attachments:
                     content = "(attachment)"
@@ -5516,7 +5512,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         )
                     return False
         reference = getattr(message, "reference", None)
-        resolved_reference = getattr(reference, "resolved", None) if reference else None
+        resolved_reference = self._allowed_reply_reference(reference)
         referenced_attachments, replied_to_self = replied_files_for_turn(self._client, resolved_reference)
         others_files = files_not_the_senders(message, resolved_reference, snapshot_attachments, referenced_attachments)
         all_attachments = list(message.attachments) + snapshot_attachments + referenced_attachments
@@ -5597,12 +5593,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         _chan_id = str(getattr(_chan, "id", ""))
         _skills = self._resolve_channel_skills(_chan_id, _parent_id or None)
         _channel_prompt = self._resolve_channel_prompt(_chan_id, _parent_id or None)
-        reply_to_id = None
-        reply_to_text = None
-        if message.reference:
-            reply_to_id = str(message.reference.message_id)
-            if message.reference.resolved:
-                reply_to_text = getattr(message.reference.resolved, "content", None) or None
+        reply_to_id = str(reference.message_id) if reference else None
+        reply_to_text = getattr(resolved_reference, "content", None) or None
         event = MessageEvent(
             text=event_text, message_type=msg_type, source=source, raw_message=message,
             message_id=str(message.id), media_urls=media_urls, media_types=media_types,
