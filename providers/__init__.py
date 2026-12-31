@@ -52,7 +52,7 @@ from typing import Any
 from hermes_cli.plugin_sdk import publish_profiles
 from hermes_cli.plugins import get_bundled_plugins_dir
 from home_retirement import on_retire
-from providers.base import ProviderProfile
+from providers.base import ProviderProfile, inferred_hostname
 from providers.model import ApiEndpoint, ExternalProcess, ModelProvider
 
 logger = logging.getLogger(__name__)
@@ -367,9 +367,10 @@ def bound_registry_key() -> tuple[str, int]:
     return key, _REGISTRY_GENERATION
 
 
-def _host_claims(host: str, claimed: str) -> bool:
+def _host_claims(host: str, claimed: str, *, exact: bool = False) -> bool:
+    """Normalize declared and inferred hostnames alike, even when pricing disallows subdomains."""
     claimed = str(claimed or "").strip().lower().rstrip(".")
-    return bool(claimed) and (host == claimed or host.endswith("." + claimed))
+    return bool(claimed) and (host == claimed or (not exact and host.endswith("." + claimed)))
 
 
 def profile_for_host(url: str, *, metadata: bool = False) -> ProviderProfile | None:
@@ -401,6 +402,32 @@ def profile_for_host(url: str, *, metadata: bool = False) -> ProviderProfile | N
             break
     _HOST_PROFILE_MEMO[memo_key] = (token, found)
     return found
+
+
+def resolve_host_claim(host: str, profile: ProviderProfile | None, known_hosts: Mapping[str, str], *,
+                       pricing: bool) -> str | None:
+    """Resolve a normalized host against one observation of each plugin's dynamic hostname.
+
+    Profile claims take precedence over static mappings. Only static mappings allow subdomains
+    for pricing; a routing match that cannot prove pricing must not fall through to another owner.
+    """
+    if profile is not None:
+        if not pricing or any(_host_claims(host, claim, exact=True)
+                              for claim in (*profile.hostnames, *profile.metadata_hostnames)):
+            return profile.name
+        if any(owner == profile.name and _host_claims(host, domain) for domain, owner in known_hosts.items()):
+            return profile.name
+        return profile.name if _host_claims(host, inferred_hostname(profile), exact=True) else None
+
+    for domain, owner in known_hosts.items():
+        if _host_claims(host, domain):
+            return owner
+    # Resolve against the currently bound home, never a previous lookup's profile or hostname.
+    for candidate in list_providers():
+        domain = inferred_hostname(candidate)
+        if _host_claims(host, domain):
+            return candidate.name if not pricing or _host_claims(host, domain, exact=True) else None
+    return None
 
 
 def list_providers() -> list[ProviderProfile]:
