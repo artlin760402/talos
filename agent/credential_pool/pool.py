@@ -1125,12 +1125,18 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                 entry = self._sync_entry_from_auth_store(entry)
                 updated = self._post_tokens_refresh(entry)
             elif (plugin_refresh := plugin_refresh_hook(self.provider)) is not None:
-                rotated = plugin_refresh(entry)
+                # Hand the hook a snapshot: the entry is a live mutable row, and in-place
+                # field/extra mutation would bypass the allowlist the result merge enforces.
+                rotated = plugin_refresh(replace(entry, extra=dict(entry.extra)))
                 if not rotated:
                     # ``None``/empty = the plugin could not rotate: bench like a failed refresh POST, never
                     # report the stale row as refreshed (the loop would replay the dead bearer).
                     raise RuntimeError("provider refresh_credential returned no rotated fields")
                 updated = apply_plugin_refresh_result(entry, rotated)
+                if updated is entry:
+                    # Every key was refused or inert: nothing rotated, so bench like the empty
+                    # result instead of stamping a stale bearer refreshed.
+                    raise RuntimeError("provider refresh_credential returned no rotated fields")
             elif self.provider == "nous":
                 # The bearer the request SENT, not this row's (maybe older) copy: adopting it replays the 401.
                 stale_key = failed_key or entry.runtime_api_key or entry.agent_key or entry.access_token
