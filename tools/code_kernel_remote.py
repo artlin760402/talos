@@ -33,7 +33,9 @@ from hermes_constants import hermes_home_key
 from terminal_backends.backends import is_retired_env
 from tools.clean_truncation import captured_stream
 from tools.code_execution_rpc import RpcLog, _execute_checked, _private_dirs_cmd, _remote_write, in_flight_fields, tool_errors_since
-from tools.code_kernel import RUNNER_CELL_SOURCE, KernelRegistry, lost_state_note, stale_modules_warning
+from tools.code_kernel import (
+    RUNNER_CELL_SOURCE, KernelRegistry, lost_state_note, record_subprocess_exits, stale_modules_warning,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -498,6 +500,7 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
             if lost_why == "gone" else lost_state_note(lost_why)))
     if cell_status == "error" and result["traceback"]:
         result["error"] = result["traceback"].strip().splitlines()[-1]
+    record_subprocess_exits(kernel_info, cell_payload)
     stale_warning = stale_modules_warning(cell_payload)
     if stale_warning:
         kernel_info["warning"] = stale_warning  # the caller rebuilds the result but keeps `kernel`
