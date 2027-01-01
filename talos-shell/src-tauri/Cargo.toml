@@ -1,0 +1,20 @@
+[package]
+name = "talos-shell"
+version = "0.1.0"
+description = "Talos — Rust (Tauri v2) shell wrapping the Hermes web dashboard"
+edition = "2021"
+
+[lib]
+name = "talos_shell_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# "unstable" enables the multi-webview APIs (Window::add_child) used for
+# the native sidebar child webview — the core of the iframe replacement.
+tauri = { version = "2", features = ["unstable"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"

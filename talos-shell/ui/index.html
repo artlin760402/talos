@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Talos — sidebar bridge demo</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body { margin: 0; height: 100%; font-family: system-ui, sans-serif; }
+      body { display: flex; flex-direction: column; background: #14161a; color: #e8e6e1; }
+      header {
+        display: flex; gap: 8px; align-items: center;
+        padding: 8px 12px; background: #1d2026; border-bottom: 1px solid #333;
+      }
+      header input { flex: 1; padding: 6px 8px; }
+      #layout { flex: 1; display: flex; min-height: 0; }
+      #main { flex: 1; padding: 16px; overflow: auto; }
+      #divider {
+        width: 6px; cursor: col-resize; background: #333; flex: none;
+        touch-action: none;
+      }
+      #divider:hover { background: #b8860b; }
+      #sidebar-box {
+        width: 420px; flex: none; position: relative;
+        background: #1a1c20; border-left: 1px dashed #555;
+        display: flex; align-items: center; justify-content: center;
+        color: #888; text-align: center; padding: 16px;
+      }
+      /* When the native child webview is open it covers this box exactly;
+         the placeholder text is only visible in a plain browser. */
+      #sidebar-box.open { color: transparent; }
+      #status {
+        padding: 6px 12px; font-family: monospace; font-size: 12px;
+        background: #1d2026; border-top: 1px solid #333;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Sidebar bridge demo. Normally the main window loads the Hermes
+         web dashboard (TALOS_DASHBOARD_URL, default 127.0.0.1:9119);
+         run with TALOS_DEMO_UI=1 to load this bundled page instead and
+         validate native child-webview layout sync. -->
+    <header>
+      <strong>Talos</strong>
+      <input id="url" value="https://example.com" aria-label="Sidebar URL" />
+      <button id="open">Open sidebar</button>
+      <button id="close">Close</button>
+    </header>
+    <div id="layout">
+      <main id="main">
+        <h1>Sidebar bridge demo</h1>
+        <p>
+          The pane on the right is a <em>native child webview</em> positioned
+          by Rust — not an iframe, so no X-Frame-Options/CSP restrictions.
+          Drag the divider or resize the window: the frontend reports the
+          sidebar box via <code>resize_sidebar</code> and Rust keeps the
+          pane glued to it.
+        </p>
+      </main>
+      <div id="divider" role="separator" aria-orientation="vertical"></div>
+      <aside id="sidebar-box">native sidebar webview goes here</aside>
+    </div>
+    <div id="status">starting…</div>
+    <script src="sidebar-bridge.js"></script>
+  </body>
+</html>
