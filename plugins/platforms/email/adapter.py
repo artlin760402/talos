@@ -128,7 +128,7 @@ def _tls_context(verify: bool, host: str) -> ssl.SSLContext:
         return ssl.create_default_context()
     if host not in ("127.0.0.1", "::1", "localhost"):
         logger.warning("TLS verification disabled for non-loopback host %s", host)
-    return ssl._create_unverified_context()  # noqa: S323 -- explicit per-account verify opt-out (self-signed local bridges); non-loopback use is warned above
+    return ssl._create_unverified_context()  # noqa: S323 -- explicit per-account verify opt-out (self-signed local bridges); non-loopback use is warned above  # unverified TLS only behind explicit operator opt-out with warning; verified by default # nosec B323
 
 
 def _close_imap(imap: imaplib.IMAP4) -> None:

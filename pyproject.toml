@@ -823,3 +823,11 @@ python-version = "3.13"
 [tool.ty.rules]
 unknown-argument = "warn"
 redundant-cast = "ignore"
+
+# Bandit: B608/B310 bulk false positives are skipped here (placeholder
+# assembly / prompt strings and pinned or operator-configured URLs);
+# see .bandit for the full rationale. Other Medium+ production findings
+# carry inline "# nosec" reasons.
+[tool.bandit]
+skips = ["B608", "B310"]
+exclude_dirs = ["tests", "evals", "optional-skills", "skills", "scripts", "apps", "web", "talos-shell", ".github", ".venv", "node_modules", "third_party"]

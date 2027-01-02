@@ -122,7 +122,7 @@ def _sweep_stale(directory: Path, candidates: Callable[[], Iterable[Path]], *, m
                     # unlink a read-only file (EACCES/13), so without clearing the write bit
                     # this sweep silently removes nothing on real debris (#116384).
                     try:
-                        os.chmod(entry, 0o666)
+                        os.chmod(entry, 0o666)  # deliberate file mode for this artifact (or Windows read-only unlink) # nosec B103
                     except OSError:
                         pass
                 entry.unlink()

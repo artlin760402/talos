@@ -50,7 +50,7 @@ def is_safe_path(path: Path) -> bool:
     try:
         # Deliberate /tmp alias detection (#98854): we resolve the POSIX root
         # itself so the same directory matches under /private/tmp.
-        relative_tmp = resolved.relative_to(Path("/tmp").resolve())  # no-tmp: ok — alias detection, not a scratch path
+        relative_tmp = resolved.relative_to(Path("/tmp").resolve())  # no-tmp: ok — alias detection, not a scratch path  # deliberate /tmp path: protocol-fixed, detection-only, sandbox-side, or AF_UNIX length fallback # nosec B108
     except (ValueError, OSError):
         return False
     return bool(relative_tmp.parts and relative_tmp.parts[0].startswith("hermes-"))
@@ -215,7 +215,7 @@ def _still_in_place(p: Path) -> bool:
 
     The root itself may be a link: a home moved to another disk, or macOS ``/tmp``.
     """
-    home, tmp = get_hermes_home(), Path("/tmp")  # no-tmp: ok — safe root, not a scratch path
+    home, tmp = get_hermes_home(), Path("/tmp")  # no-tmp: ok — safe root, not a scratch path  # deliberate /tmp path: protocol-fixed, detection-only, sandbox-side, or AF_UNIX length fallback # nosec B108
     try:
         resolved = p.resolve()
         for root in (home, home.resolve()):

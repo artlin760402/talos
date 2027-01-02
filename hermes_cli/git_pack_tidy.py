@@ -127,7 +127,7 @@ def _pinned(pack: Path, cutoff: float) -> bool:
 
 def _unlink(part: Path) -> None:
     if os.name == "nt":
-        os.chmod(part, 0o666)  # git writes packs read-only; Windows refuses to unlink those
+        os.chmod(part, 0o666)  # git writes packs read-only; Windows refuses to unlink those  # deliberate file mode for this artifact (or Windows read-only unlink) # nosec B103
     part.unlink()
 
 

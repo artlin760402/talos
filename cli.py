@@ -1274,7 +1274,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             from terminal_backends.local import build_subprocess_env
             from hermes_cli._subprocess_compat import windows_hide_flags
             result = subprocess.run(  # noqa: S602 -- quick_commands are user-authored shell snippets from config, never model input
-                exec_cmd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                exec_cmd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace",  # user/operator-authored shell command by design, never model or remote input # nosec B602
                 timeout=30, env=build_subprocess_env(),
                 creationflags=windows_hide_flags(),  # no console flash on Windows (#56747),
                 check=False,

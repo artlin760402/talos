@@ -15,7 +15,7 @@ def is_appimage_mount_path(path: str) -> bool:
     if not rest or not parent:
         return False
     # no-tmp: ok — matches where the AppImage runtime mounts; nothing is written here.
-    tmp_roots = {"/tmp", "/var/tmp"}
+    tmp_roots = {"/tmp", "/var/tmp"}  # deliberate /tmp path: protocol-fixed, detection-only, sandbox-side, or AF_UNIX length fallback # nosec B108
     tmpdir = os.environ.get("TMPDIR", "")
     if tmpdir.startswith("/"):
         tmp_roots.add(os.path.normpath(tmpdir))

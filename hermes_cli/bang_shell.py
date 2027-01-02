@@ -114,7 +114,7 @@ def run_bang_command(command: str, *, cwd: Optional[str] = None, timeout: int = 
     try:
         # shell=True is intentional (matches quick_commands): the human typed this, not the model.
         proc = subprocess.Popen(  # noqa: S602 -- the human typed this command (see comment above)
-            command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,  # user/operator-authored shell command by design, never model or remote input # nosec B602
             encoding="utf-8", errors="replace", cwd=run_cwd, env=_bang_env(),
             creationflags=creationflags)
     except Exception as exc:
