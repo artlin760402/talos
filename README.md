@@ -1,3 +1,53 @@
+# Talos
+
+> **The main change: Electron is removed.** Talos replaces the Electron
+> desktop shell with a native **Rust + Tauri v2** shell — no bundled
+> Chromium, install size from ~1GB down to tens of megabytes.
+
+Talos is a reforging of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)
+(MIT License) that keeps the agent and drops the heavy desktop armor:
+
+- **Electron removed** — the desktop shell is Rust + Tauri v2 using the
+  system webview (WebKitGTK on Linux), not Electron + bundled Chromium.
+- **Hermes thinks, Talos is the body** — the Python backend, agent logic,
+  and tool calls are unchanged; the shell wraps the existing `web/`
+  React dashboard and spawns the Python backend.
+- **Sidebar without iframe** — the sidebar pane is a native child
+  webview positioned, resized, and scripted by Rust
+  (`open_sidebar` / `resize_sidebar` / `close_sidebar` / `sidebar_eval`),
+  so cross-origin pages load and can be driven, free of the iframe
+  sandbox that limits the webapp.
+- **Linux/Ubuntu first, GUI only** — no TUI; Windows/macOS later.
+- **Emblem** — the hundred-pace snake, sacred guardian of Taiwan's
+  Paiwan and Rukai peoples: a guardian, not an invader, like Talos the
+  bronze giant who guarded Crete in Greek myth.
+
+Shell code, architecture, and build instructions live in
+[`talos-shell/`](talos-shell/README.md)
+([繁體中文](talos-shell/README.zh-TW.md)).
+
+| | Hermes (upstream) | Talos |
+|---|---|---|
+| Agent backend | Python | Python (unchanged) |
+| Desktop shell | **Electron + Chromium** | **Rust + Tauri (system webview)** |
+| Sidebar | iframe (sandboxed) | Native child webview |
+| Install size | ~1GB AppImage | Tens of MB (goal) |
+| Platforms | Cross-platform | Linux/Ubuntu first |
+| Interface | GUI + TUI | GUI only |
+
+Talos is an independent project, not affiliated with Nous Research.
+Original code © 2025 Nous Research under the MIT License; see
+[LICENSE](LICENSE). The Hermes name and trademarks belong to their
+respective owners.
+
+---
+
+## Upstream Hermes README
+
+Everything below is the original upstream Hermes Agent README, kept for
+reference. Where it describes the Electron desktop app, Talos replaces
+that shell as described above.
+
 <p align="center">
   <a href="https://hermesagent.com/"><img src="assets/banner.png" alt="Hermes Agent" width="100%"></a>
 </p>
