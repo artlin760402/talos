@@ -80,36 +80,151 @@ a platform binary (esbuild-style optionalDependencies), Linux x64 first.
   resize (debounced), graceful no-op in a plain browser. Run the shell
   with `TALOS_DEMO_UI=1` to load it instead of the dashboard.
 
-### Build / run (Linux)
+### Prerequisites (Linux/Ubuntu)
 
-System deps (Ubuntu):
+- A desktop session (Talos is GUI-only and needs a display).
+- The Python backend installed, with `hermes` on your `PATH`
+  (`hermes webapp` must run). The backend is not bundled with Talos.
+- Rust via [rustup](https://rustup.rs) — not the distro `rustc`
+  package, which is usually too old for Tauri v2.
+- Tauri system libraries and the Tauri CLI:
 
 ```sh
+sudo apt update
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
   libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+cargo install tauri-cli --version "^2" --locked
 ```
 
-Rust via rustup, then:
+### Build
 
 ```sh
-cd talos-shell/src-tauri
-cargo run                      # dev run (needs a display)
-TALOS_DEMO_UI=1 cargo run      # sidebar bridge demo page
-cargo build --release
+git clone https://github.com/artlin760402/talos.git
+cd talos/talos-shell/src-tauri
+
+cargo run                 # dev run
+TALOS_DEMO_UI=1 cargo run # sidebar bridge demo page instead of the dashboard
+cargo build --release     # -> target/release/talos-shell
+```
+
+AppImage + deb bundles:
+
+```sh
+cd ../../..   # repo root
+talos-shell/scripts/package-linux.sh
+# equivalent to: cd talos-shell/src-tauri && cargo tauri build --bundles appimage,deb
+# -> talos-shell/src-tauri/target/release/bundle/appimage/Talos_0.1.0_amd64.AppImage
+# -> talos-shell/src-tauri/target/release/bundle/deb/Talos_0.1.0_amd64.deb
 ```
 
 CI: `.github/workflows/talos-shell.yml` (cargo check + release build
 on Ubuntu) and `.github/workflows/bandit-critical.yml` (Bandit
 Medium+ must stay at zero) run on push/PR to main.
 
-### Packaging
+### Install
 
-AppImage + deb via the Tauri bundler, and an esbuild-style npm
-package (platform binary in `optionalDependencies`, Linux x64 first).
-The Python backend is not bundled — Talos reuses or spawns it — so
-packages stay in the tens-of-megabytes range instead of Electron's
-~1GB. Details, build script, and release checklist:
-[PACKAGING.md](PACKAGING.md).
+```sh
+# deb — apt pulls the system webview libraries
+# (libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1, librsvg2-2):
+sudo apt install ./Talos_0.1.0_amd64.deb
+
+# AppImage — no install, run it in place:
+chmod +x Talos_0.1.0_amd64.AppImage
+./Talos_0.1.0_amd64.AppImage
+```
+
+An npm package (`npm i -g @artlin760402/talos`, esbuild-style platform
+binary in `optionalDependencies`, Linux x64 first) is prepared in
+`npm/` but **not published yet**. Details and the release checklist:
+[PACKAGING.md](PACKAGING.md). The Python backend is not bundled —
+Talos reuses or spawns it — so packages stay in the
+tens-of-megabytes range instead of Electron's ~1GB.
+
+### Launch
+
+```sh
+talos                            # installed deb / npm; or pick "Talos" in the app menu
+./Talos_0.1.0_amd64.AppImage     # AppImage
+cd talos-shell/src-tauri && cargo run   # from a source checkout
+```
+
+What happens on launch:
+
+1. Talos checks the dashboard port (default `http://127.0.0.1:9119`).
+2. Gateway already listening (you started `hermes webapp` or the CLI
+   gateway): Talos connects to it and never kills or replaces it.
+   Talos and the CLI coexist on one gateway, one config
+   (`~/.hermes/config.yaml`), and one vault (`~/.hermes/vault/`).
+3. Nothing listening: Talos spawns `TALOS_BACKEND_CMD`
+   (default `hermes webapp`), waits up to `TALOS_BACKEND_WAIT_SECS`
+   (default 15), restarts it on crash (max 3, 1s/2s/4s backoff),
+   appends output to `TALOS_BACKEND_LOG`
+   (default `$TMPDIR/talos-backend.log`), and on quit kills only the
+   child it spawned.
+4. The main window opens on the dashboard. To use the sidebar, set a
+   URL in the sidebar settings row (shown only inside Tauri); the
+   native child webview carries that site, and signing in there once
+   persists the site's cookies in Talos' own app data
+   (`~/.local/share/com.artlin760402.talos`), like a browser profile.
+   Clearing the URL detaches the pane; in a plain browser the plugin
+   slot behaves exactly as upstream.
+
+Environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TALOS_DASHBOARD_URL` | `http://127.0.0.1:9119` | Dashboard / gateway address to load |
+| `TALOS_BACKEND_CMD` | `hermes webapp` | Backend command to spawn if the port is free |
+| `TALOS_BACKEND_WAIT_SECS` | `15` | Seconds to wait for the spawned backend |
+| `TALOS_BACKEND_LOG` | `$TMPDIR/talos-backend.log` | Spawned backend stdout/stderr log |
+| `TALOS_DEMO_UI` | unset | `1` loads the sidebar bridge demo page instead |
+| `HERMES_HOME` | `~/.hermes` | Config/vault profile directory (shared with the CLI) |
+
+Examples:
+
+```sh
+TALOS_DASHBOARD_URL=http://127.0.0.1:9120 talos          # gateway on another port
+HERMES_HOME=~/.hermes/profiles/work talos                # a specific profile
+TALOS_BACKEND_CMD="hermes webapp --port 9120" talos      # custom spawn command
+```
+
+### Update
+
+The backend updates itself from the shared config; a custom source
+list in `~/.hermes/config.yaml` applies to Talos and the CLI alike:
+
+```yaml
+updates:
+  repository_url:
+    - https://git.example.com/you/hermes-agent.git
+    - https://github.com/NousResearch/hermes-agent.git
+```
+
+URLs are tried in order; only connectivity failures (DNS, refused,
+timeout, HTTP 5xx) move to the next one. Auth, TLS, SSH host-key, or
+404 errors stop the update, and if every source fails it stops — it
+never contacts a source outside the list. A single string instead of
+a list also works; unset means the original update flow.
+
+Update the shell itself by pulling and rebuilding, or installing a
+newer deb/AppImage over the old one.
+
+### Troubleshooting
+
+- **`gdk-3.0` / `webkit2gtk-4.1` not found while building** — install
+  the Tauri system libraries from Prerequisites.
+- **Dashboard never loads** — check `hermes webapp` runs standalone,
+  then read `$TMPDIR/talos-backend.log` for the spawned backend's
+  output. Raise `TALOS_BACKEND_WAIT_SECS` on a slow first start.
+- **Port 9119 in use** — normally your own gateway; Talos connects to
+  it. If it is something else, set `TALOS_DASHBOARD_URL` to a free
+  port and run the backend there.
+- **Sidebar site asks to sign in again** — cookies live in Talos' app
+  data, not Chrome; sign in once inside the sidebar. Vault passwords
+  are shared with the CLI, site cookies are not.
+- **Headless / no display** — Talos needs a desktop session; use the
+  CLI or web dashboard instead.
 
 ### Stubbed / not yet
 
