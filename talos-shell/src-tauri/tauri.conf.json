@@ -19,7 +19,26 @@
     "targets": [
       "appimage",
       "deb"
-    ]
+    ],
+    "category": "Utility",
+    "copyright": "MIT License. Original copyright (c) 2025 Nous Research.",
+    "publisher": "Talos contributors",
+    "shortDescription": "Rust (Tauri) shell replacing Electron; native sidebar child webview",
+    "longDescription": "Talos is a Rust (Tauri v2) desktop shell that replaces Electron: it wraps the existing web dashboard in the system webview, spawns or reuses the Python backend, and carries the sidebar in a native child webview instead of an iframe. Linux/Ubuntu first, GUI only.",
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1",
+          "librsvg2-2"
+        ],
+        "section": "utils"
+      }
+    }
   },
   "identifier": "com.artlin760402.talos",
   "productName": "Talos",

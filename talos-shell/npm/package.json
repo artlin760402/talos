@@ -1,0 +1,1 @@
+{"bin":{"talos":"bin/talos.js"},"description":"Talos — Rust (Tauri v2) shell replacing Electron; native sidebar child webview. Linux/Ubuntu first.","engines":{"node":">=18"},"files":["bin/","README.md"],"keywords":["tauri","rust","desktop","linux"],"license":"MIT","name":"@artlin760402/talos","optionalDependencies":{"@artlin760402/talos-linux-x64":"0.1.0"},"version":"0.1.0"}

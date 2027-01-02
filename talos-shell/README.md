@@ -98,9 +98,18 @@ TALOS_DEMO_UI=1 cargo run      # sidebar bridge demo page
 cargo build --release
 ```
 
-CI build definition is kept at `ci/talos-shell.yml` in this directory —
-move it to `.github/workflows/` to enable (workflow files need a
-credential with workflows permission to push).
+CI: `.github/workflows/talos-shell.yml` (cargo check + release build
+on Ubuntu) and `.github/workflows/bandit-critical.yml` (Bandit
+Medium+ must stay at zero) run on push/PR to main.
+
+### Packaging
+
+AppImage + deb via the Tauri bundler, and an esbuild-style npm
+package (platform binary in `optionalDependencies`, Linux x64 first).
+The Python backend is not bundled — Talos reuses or spawns it — so
+packages stay in the tens-of-megabytes range instead of Electron's
+~1GB. Details, build script, and release checklist:
+[PACKAGING.md](PACKAGING.md).
 
 ### Stubbed / not yet
 
@@ -109,7 +118,7 @@ credential with workflows permission to push).
   `localStorage["talos-sidebar-url"]` set, the cockpit sidebar box is
   carried by the native child webview and synced on layout changes;
   in a plain browser, or without that URL, the plugin slot behaves
-  exactly as upstream. A sidebar URL settings UI is still to come.
+  exactly as upstream. A sidebar URL settings UI (Tauri-only settings row) sets/clears that URL.
 - No tray, global shortcuts, auto-update, deep links (Phase 4).
 - Icon: hundred-pace snake emblem (`src-tauri/icons/icon.png`).
 - Windows/macOS untested; Linux first.

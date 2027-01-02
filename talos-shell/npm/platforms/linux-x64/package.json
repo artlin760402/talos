@@ -1,0 +1,1 @@
+{"cpu":["x64"],"description":"Talos prebuilt binary for Linux x64 (Ubuntu first). Installed via @artlin760402/talos optionalDependencies.","files":["bin/"],"license":"MIT","name":"@artlin760402/talos-linux-x64","os":["linux"],"version":"0.1.0"}
