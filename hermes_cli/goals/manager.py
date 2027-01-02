@@ -500,7 +500,7 @@ def run_gate(gate: GoalGate, *, cwd: Optional[str] = None) -> tuple[bool, int, s
             # of one unmappable byte (emoji/CJK on a non-UTF-8 Windows console) kills the reader
             # thread and the tail the agent needs arrives empty.
             proc = subprocess.run(  # noqa: S602 -- goal gates are user-authored shell commands
-                gate.command, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                gate.command, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace",  # user/operator-authored shell command by design, never model or remote input # nosec B602
                 timeout=max(1, int(gate.timeout_seconds)), cwd=cwd or None, env=env,
                 check=False,
             )

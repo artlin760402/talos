@@ -66,7 +66,7 @@ def lan_address() -> Optional[str]:
             address = probe.getsockname()[0]
     except OSError:
         return None
-    return None if address.startswith("127.") or address == "0.0.0.0" else address
+    return None if address.startswith("127.") or address == "0.0.0.0" else address  # wildcard/loopback host literal for comparison or display, not a bind # nosec B104
 
 
 def _public_url(raw: Optional[str]) -> str:
@@ -374,7 +374,7 @@ def _lan_host(home: Path) -> str:
     from gateway.webapp_listener import _specific_address, webapp_settings
 
     host = webapp_settings(home).host
-    return host if _specific_address(host) else "0.0.0.0"
+    return host if _specific_address(host) else "0.0.0.0"  # deliberate LAN wildcard bind when operator chose no specific interface # nosec B104
 
 
 def _shown_address(host: str) -> Optional[str]:

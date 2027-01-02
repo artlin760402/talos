@@ -416,7 +416,7 @@ class VercelSandboxEnvironment(BaseEnvironment):
 
     def _vercel_bulk_download(self, dest_tar_path: Path) -> None:
         archive_member = self._remote_hermes_dir().lstrip("/")
-        remote_tar = f"/tmp/.hermes_sync.{os.getpid()}.tar"  # no-tmp: ok — remote sandbox path
+        remote_tar = f"/tmp/.hermes_sync.{os.getpid()}.tar"  # no-tmp: ok — remote sandbox path  # deliberate /tmp path: protocol-fixed, detection-only, sandbox-side, or AF_UNIX length fallback # nosec B108
         sandbox = self._require_sandbox()
         try:
             # --exclude: live sockets cannot be archived ("socket ignored") and must not fail the download.

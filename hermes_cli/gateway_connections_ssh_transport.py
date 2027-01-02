@@ -125,7 +125,7 @@ def validate_key_path(key_path: str) -> None:
 
 def short_control_dir() -> Path:
     # no-tmp: ok — AF_UNIX's 104-byte sun_path rules out a deep root; parent and child are checked before use.
-    return Path(f"/tmp/hermes-ssh-{os.getuid()}")  # windows-footgun: ok — POSIX-only (win32 refused upstream)
+    return Path(f"/tmp/hermes-ssh-{os.getuid()}")  # windows-footgun: ok — POSIX-only (win32 refused upstream)  # deliberate /tmp path: protocol-fixed, detection-only, sandbox-side, or AF_UNIX length fallback # nosec B108
 
 
 def default_control_dir(root: Path) -> Path:

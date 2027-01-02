@@ -289,7 +289,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         LocalEnvironment overrides this on hosts where ``/tmp`` may be missing
         and ``TMPDIR`` is the portable writable location.
         """
-        return "/tmp"  # no-tmp: ok — sandbox-side (remote container) temp dir, not the host
+        return "/tmp"  # no-tmp: ok — sandbox-side (remote container) temp dir, not the host  # deliberate /tmp path: protocol-fixed, detection-only, sandbox-side, or AF_UNIX length fallback # nosec B108
 
     def __init__(self, cwd: str, timeout: int, env: dict | None = None, persist_env: bool = True):
         self.cwd = cwd

@@ -25,7 +25,7 @@ ROUTE_CLASSES = frozenset({"other", "portal", "unknown", "welcome"})
 # local-server route; unresolved = no provider resolved (empty, ``auto``, unreadable).
 PROVIDER_KINDS = frozenset({"custom", "local", "shipped", "unresolved"})
 
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})  # wildcard/loopback host literal for comparison or display, not a bind # nosec B104
 _UNRESOLVED_PROVIDERS = frozenset({"", "auto", "unknown", "none"})
 
 

@@ -1,0 +1,34 @@
+# Bandit configuration for talos. Usage: bandit -c .bandit -r . -ll
+# (mirrored in pyproject.toml [tool.bandit] for -c pyproject.toml;
+# keep the two in sync). Bandit does not auto-discover either file.
+#
+# B608 (hardcoded_sql_expressions) and B310 (urllib_urlopen) are skipped
+# globally: in this codebase the B608 hits are placeholder assembly
+# (",".join("?" * n)) and prompt/doc strings, not string-formatted SQL
+# with user input, and the B310 hits open pinned or operator-configured
+# URLs. Annotating 650+ sites inline is not feasible (some flagged lines
+# sit inside multiline strings). Real SQL injection / SSRF review happens
+# in code review; every other Medium+ production finding is annotated
+# inline with a site-specific "# nosec" reason instead of being skipped
+# here.
+#
+# Excluded directories are out of annotation scope: tests and evals,
+# optional-skills/skills/scripts/apps (non-production or separately
+# maintained), web and talos-shell (TypeScript/Rust, no Python), and
+# .github (CodeQL canaries there are intentional alert fixtures).
+skips:
+  - B608
+  - B310
+exclude_dirs:
+  - tests
+  - evals
+  - optional-skills
+  - skills
+  - scripts
+  - apps
+  - web
+  - talos-shell
+  - .github
+  - .venv
+  - node_modules
+  - third_party

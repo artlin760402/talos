@@ -362,8 +362,8 @@ _BASE_SECURITY_ARGS = [
     "--cap-add", "DAC_OVERRIDE",
     "--cap-add", "CHOWN",
     "--cap-add", "FOWNER",
-    "--tmpfs", "/tmp:rw,nosuid,size=512m",  # no-tmp: ok — container tmpfs mount spec
-    "--tmpfs", "/var/tmp:rw,noexec,nosuid,size=256m"]
+    "--tmpfs", "/tmp:rw,nosuid,size=512m",  # no-tmp: ok — container tmpfs mount spec  # deliberate /tmp path: protocol-fixed, detection-only, sandbox-side, or AF_UNIX length fallback # nosec B108
+    "--tmpfs", "/var/tmp:rw,noexec,nosuid,size=256m"]  # deliberate /tmp path: protocol-fixed, detection-only, sandbox-side, or AF_UNIX length fallback # nosec B108
 
 # Fork-bomb guard, applied only when the pids cgroup controller is available. The pids cgroup counts
 # THREADS, and a sandbox that hosts the Bot Screen runs a desktop in here: measured on

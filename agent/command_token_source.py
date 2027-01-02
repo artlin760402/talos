@@ -58,7 +58,7 @@ def _mint(command: str, label: str) -> tuple[str, Optional[float]]:
         raise CommandTokenError(refused)
     try:
         completed = subprocess.run(  # noqa: S602 -- key_cmd is an operator-configured shell command, never model input
-            command, stdin=subprocess.DEVNULL, shell=True, capture_output=True, text=True, errors="replace", timeout=_MINT_TIMEOUT_SECONDS,
+            command, stdin=subprocess.DEVNULL, shell=True, capture_output=True, text=True, errors="replace", timeout=_MINT_TIMEOUT_SECONDS,  # user/operator-authored shell command by design, never model or remote input # nosec B602
             env=served_profile_child_env(inherit_credentials=True),
             check=False,
         )

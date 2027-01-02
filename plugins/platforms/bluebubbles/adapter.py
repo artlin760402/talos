@@ -69,7 +69,7 @@ _PAGINATION_SUFFIX_RE = re.compile(r"\s*\(\d+/\d+\)$")
 _ADDRESS_RE = re.compile(r"^\+\d+")
 
 _GUID_CACHE_SIZE = 500  # LRU cap for resolved chat-GUID lookups
-_LOCAL_HOSTS = {"0.0.0.0", "127.0.0.1", "localhost", "::"}
+_LOCAL_HOSTS = {"0.0.0.0", "127.0.0.1", "localhost", "::"}  # wildcard/loopback host literal for comparison or display, not a bind # nosec B104
 
 
 def _redact(text: str) -> str:

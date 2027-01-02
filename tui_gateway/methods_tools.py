@@ -205,7 +205,7 @@ def _captured_exec(rid, cmd, timeout: int, *, on_result, timeout_err: tuple, fai
     """Run ``cmd`` captured (see ``_capture_run_kwargs``) and hand the CompletedProcess to
     ``on_result``; TimeoutExpired → ``timeout_err`` (code, message), other errors → ``fail_code``."""
     try:
-        return on_result(subprocess.run(cmd, cwd=os.getcwd(), shell=shell, env=env, **_capture_run_kwargs(timeout)))
+        return on_result(subprocess.run(cmd, cwd=os.getcwd(), shell=shell, env=env, **_capture_run_kwargs(timeout)))  # shell flag for user-typed !cmd / quick command, shell grammar is the feature # nosec B602
     except subprocess.TimeoutExpired:
         return _err(rid, *timeout_err)
     except Exception as e:
@@ -498,7 +498,7 @@ def _dispatch_quick(rid, params, session, name, arg):
             return _err(rid, 4018, refused)  # the backend a plugin runs elsewhere starts this profile's commands
         # Sanitized env: the TUI server process holds every API key in os.environ.
         env = _tools_mod("terminal_backends.local").build_subprocess_env()
-        r = subprocess.run(qc.get("command", ""), shell=True, env=env, **_capture_run_kwargs(30))  # noqa: S604 -- quick_commands are user-authored shell snippets from config, never model input
+        r = subprocess.run(qc.get("command", ""), shell=True, env=env, **_capture_run_kwargs(30))  # noqa: S604 -- quick_commands are user-authored shell snippets from config, never model input  # user/operator-authored shell command by design, never model or remote input # nosec B602
         output = _tools_mod("agent.redaction.cut").hidden_head(
             _joined_output(r), 4000, _tools_mod("agent.redact").redact_sensitive_text)
         if r.returncode != 0:
@@ -1975,7 +1975,7 @@ def _(rid, params: dict) -> dict:
     # The child must not inherit credentials held by the long-lived gateway process.
     env = _tools_mod("terminal_backends.local").build_subprocess_env(strip_launch_profile=True)
     return _captured_exec(  # noqa: S604 -- !cmd typed by the user; shell grammar is the feature (comment above)
-        rid, cmd, 30, shell=True, env=env, fail_code=5003,
+        rid, cmd, 30, shell=True, env=env, fail_code=5003,  # shell= kwarg on operator-configured command / variable-name false positive # nosec B604
         timeout_err=(5002, "command timed out (30s)"), on_result=done)
 
 

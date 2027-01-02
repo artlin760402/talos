@@ -56,7 +56,7 @@ def _spawn_exec_shell(exec_cmd: str, cwd: Optional[str]) -> subprocess.Popen:
     (POSIX; Windows ignores it and _stop_exec_tree walks the tree with taskkill /T)."""
     from terminal_backends.local import build_subprocess_env
     return subprocess.Popen(  # noqa: S602 -- quick_commands are user-authored shell snippets from config, never model input
-        exec_cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=build_subprocess_env(), cwd=cwd,
+        exec_cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=build_subprocess_env(), cwd=cwd,  # user/operator-authored shell command by design, never model or remote input # nosec B602
         start_new_session=True,  # detached-spawn: ok — awaited; the timeout/cancel path kills its group
     )
 

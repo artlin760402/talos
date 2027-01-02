@@ -539,7 +539,7 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
     def _chmod_if_managed(self):
         if self._managed:
             try:
-                os.chmod(self.baseFilename, 0o660)
+                os.chmod(self.baseFilename, 0o660)  # deliberate file mode for this artifact (or Windows read-only unlink) # nosec B103
             except OSError:
                 pass
 

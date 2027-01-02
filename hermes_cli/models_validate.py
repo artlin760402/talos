@@ -164,7 +164,7 @@ def _is_self_hosted_provider(provider: Optional[str]) -> bool:
 def _non_public_host(host: str) -> bool:
     """Loopback, LAN, and single-label hosts are a user's endpoint, never a vendor catalog."""
     host = (host or "").lower().rstrip(".")
-    if not host or host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"} or host.endswith(".localhost"):
+    if not host or host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"} or host.endswith(".localhost"):  # wildcard/loopback host literal for comparison or display, not a bind # nosec B104
         return bool(host)
     if host.endswith((".local", ".lan", ".internal", ".home", ".localdomain")):
         return True

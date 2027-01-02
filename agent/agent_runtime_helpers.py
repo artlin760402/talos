@@ -2918,7 +2918,7 @@ def _socket_from_stream(stream: Any):
         # anyio-backed streams expose the raw socket through SocketAttribute.raw_socket.
         with contextlib.suppress(Exception):
             from anyio.abc import SocketAttribute
-            sock = stream._stream.extra(SocketAttribute.raw_socket)
+            sock = stream._stream.extra(SocketAttribute.raw_socket)  # extra= kwarg false positive, not Django mark_safe # nosec B610
     return sock
 
 

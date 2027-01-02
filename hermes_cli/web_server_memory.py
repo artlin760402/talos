@@ -112,7 +112,7 @@ def _run_setup_command(
 ) -> subprocess.CompletedProcess:
     return subprocess.run(
         command,
-        shell=shell,
+        shell=shell,  # memory-provider setup command is operator-configured; shell flag from provider manifest # nosec B602
         executable="/bin/bash" if shell else None,
         env=_memory_provider_setup_env(),
         capture_output=True,
