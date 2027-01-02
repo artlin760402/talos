@@ -6,9 +6,12 @@
 //!   http://127.0.0.1:9119, override with `TALOS_DASHBOARD_URL`).
 //! - Backend: if nothing listens on the dashboard port, spawn the Python
 //!   backend (`TALOS_BACKEND_CMD`, default `hermes webapp`) as a child
-//!   process and kill it on exit. Best-effort: if the command is missing
-//!   the window still opens and shows the placeholder until the backend
-//!   is started some other way.
+//!   process, wait briefly for it to accept connections, restart it on
+//!   crash (bounded, with backoff), capture its output to a log file,
+//!   and kill it on exit. An externally started gateway (e.g. from the
+//!   hermes CLI) is never killed and never replaced: if the port is
+//!   already served, Talos just connects. Best-effort: if the command
+//!   is missing the window still opens.
 //! - Sidebar: NOT an iframe. The sidebar pane is a native child webview
 //!   (wry) added to the main window and positioned/sized by Rust via the
 //!   `open_sidebar` / `resize_sidebar` / `close_sidebar` commands below.
@@ -18,10 +21,12 @@
 //!   `resize_sidebar` whenever its layout changes so the child webview
 //!   tracks the sidebar box.
 
+use std::fs::OpenOptions;
 use std::net::TcpStream;
-use std::process::{Child, Command};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, WindowBuilder,
@@ -29,7 +34,20 @@ use tauri::{
 
 const SIDEBAR_LABEL: &str = "sidebar";
 
-struct Backend(Mutex<Option<Child>>);
+/// Max automatic restarts of a Talos-spawned backend that crashes.
+const MAX_BACKEND_RESTARTS: u32 = 3;
+
+struct BackendState {
+    child: Option<Child>,
+    restarts: u32,
+}
+
+/// Shared backend handle. `owned` is false when an external gateway was
+/// already listening: Talos must never kill or replace it.
+struct Backend {
+    state: Mutex<BackendState>,
+    shutting_down: AtomicBool,
+}
 
 fn dashboard_url() -> String {
     std::env::var("TALOS_DASHBOARD_URL").unwrap_or_else(|_| "http://127.0.0.1:9119".to_string())
@@ -50,27 +68,145 @@ fn backend_listening(url: &str) -> bool {
     .is_ok()
 }
 
-/// Spawn the Python backend if the dashboard port is not already served.
-/// Returns the child handle (killed on app exit) or None.
-fn spawn_backend_if_needed(url: &str) -> Option<Child> {
-    if backend_listening(url) {
-        eprintln!("[talos] backend already listening for {url}");
-        return None;
-    }
-    let cmdline =
-        std::env::var("TALOS_BACKEND_CMD").unwrap_or_else(|_| "hermes webapp".to_string());
+fn backend_cmdline() -> String {
+    std::env::var("TALOS_BACKEND_CMD").unwrap_or_else(|_| "hermes webapp".to_string())
+}
+
+fn backend_log_path() -> std::path::PathBuf {
+    std::env::var_os("TALOS_BACKEND_LOG")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("talos-backend.log"))
+}
+
+/// Spawn the backend command, appending stdout/stderr to the log file
+/// (falls back to inheriting this process's stderr if the log cannot
+/// be opened).
+fn spawn_backend() -> Option<Child> {
+    let cmdline = backend_cmdline();
     let mut parts = cmdline.split_whitespace();
     let program = parts.next()?;
     let args: Vec<&str> = parts.collect();
-    match Command::new(program).args(&args).spawn() {
+    let mut command = Command::new(program);
+    command.args(&args).stdin(Stdio::null());
+    match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(backend_log_path())
+    {
+        Ok(log) => match log.try_clone() {
+            Ok(err_log) => {
+                command
+                    .stdout(Stdio::from(log))
+                    .stderr(Stdio::from(err_log));
+            }
+            Err(_) => {
+                command.stdout(Stdio::from(log));
+            }
+        },
+        Err(e) => eprintln!("[talos] backend log unavailable ({e}); inheriting stderr"),
+    }
+    match command.spawn() {
         Ok(child) => {
-            eprintln!("[talos] spawned backend: {cmdline} (pid {})", child.id());
+            eprintln!(
+                "[talos] spawned backend: {cmdline} (pid {}), log {}",
+                child.id(),
+                backend_log_path().display()
+            );
             Some(child)
         }
         Err(e) => {
             eprintln!("[talos] could not spawn backend `{cmdline}`: {e}; start it manually");
             None
         }
+    }
+}
+
+/// Poll until the dashboard port accepts connections or the timeout
+/// (`TALOS_BACKEND_WAIT_SECS`, default 15) expires. Returns true when
+/// the backend is reachable. Never blocks app startup beyond timeout.
+fn wait_for_backend(url: &str) -> bool {
+    let secs: u64 = std::env::var("TALOS_BACKEND_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(15);
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if backend_listening(url) {
+            eprintln!("[talos] backend ready at {url}");
+            return true;
+        }
+        if Instant::now() >= deadline {
+            eprintln!("[talos] backend not ready after {secs}s; opening window anyway");
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Watch a Talos-spawned backend and restart it on crash, up to
+/// MAX_BACKEND_RESTARTS times with 1s/2s/4s backoff. Stops when the
+/// app shuts down, when the restart budget is spent, or when an
+/// external gateway takes over the port (never fight the CLI).
+fn monitor_backend(backend: Arc<Backend>, url: String) {
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if backend.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let exited = {
+            let mut guard = match backend.state.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            match guard.child.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        eprintln!("[talos] backend exited: {status}");
+                        guard.child = None;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(_) => false,
+                },
+                None => return, // external gateway or spawn failed
+            }
+        };
+        if !exited {
+            continue;
+        }
+        if backend_listening(&url) {
+            eprintln!("[talos] external gateway now serving {url}; not restarting");
+            return;
+        }
+        let attempt = {
+            let mut guard = match backend.state.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if guard.restarts >= MAX_BACKEND_RESTARTS {
+                eprintln!("[talos] backend restart budget spent; leaving it down");
+                return;
+            }
+            guard.restarts += 1;
+            guard.restarts
+        };
+        let backoff = Duration::from_secs(1 << (attempt - 1));
+        eprintln!("[talos] restarting backend in {backoff:?} (attempt {attempt})");
+        std::thread::sleep(backoff);
+        if backend.shutting_down.load(Ordering::SeqCst) || backend_listening(&url) {
+            return;
+        }
+        let child = spawn_backend();
+        let mut guard = match backend.state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        guard.child = child;
+        if guard.child.is_none() {
+            return;
+        }
+        drop(guard);
+        wait_for_backend(&url);
     }
 }
 
@@ -147,11 +283,31 @@ async fn sidebar_eval(app: AppHandle, script: String) -> Result<(), String> {
 
 pub fn run() {
     let url = dashboard_url();
-    let backend = spawn_backend_if_needed(&url);
+    // Coexist with an externally started gateway (hermes CLI): connect
+    // only, never spawn over it and never kill it on exit.
+    let child = if backend_listening(&url) {
+        eprintln!("[talos] backend already listening for {url}; using external gateway");
+        None
+    } else {
+        let spawned = spawn_backend();
+        if spawned.is_some() {
+            wait_for_backend(&url);
+        }
+        spawned
+    };
+    let backend = Arc::new(Backend {
+        state: Mutex::new(BackendState { child, restarts: 0 }),
+        shutting_down: AtomicBool::new(false),
+    });
+    {
+        let monitor = Arc::clone(&backend);
+        let monitor_url = url.clone();
+        std::thread::spawn(move || monitor_backend(monitor, monitor_url));
+    }
     let external: url::Url = url.parse().expect("TALOS_DASHBOARD_URL must be a URL");
 
     tauri::Builder::default()
-        .manage(Backend(Mutex::new(backend)))
+        .manage(backend)
         .invoke_handler(tauri::generate_handler![
             open_sidebar,
             resize_sidebar,
@@ -182,10 +338,14 @@ pub fn run() {
         .expect("error while building Talos")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app_handle.try_state::<Backend>() {
-                    if let Ok(mut guard) = state.0.lock() {
-                        if let Some(mut child) = guard.take() {
+                if let Some(state) = app_handle.try_state::<Arc<Backend>>() {
+                    state.shutting_down.store(true, Ordering::SeqCst);
+                    if let Ok(mut guard) = state.state.lock() {
+                        // Only a Talos-spawned child is killed; an
+                        // external gateway keeps running.
+                        if let Some(mut child) = guard.child.take() {
                             let _ = child.kill();
+                            let _ = child.wait();
                         }
                     }
                 }
