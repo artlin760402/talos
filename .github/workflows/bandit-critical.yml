@@ -1,0 +1,50 @@
+name: Bandit critical check
+
+# SAST gate: fail on any Medium+ Bandit finding in production Python.
+# Config (.bandit) skips only bulk false-positive classes B608/B310 with
+# reasons in its header; retained Medium+ findings carry inline
+# "# nosec Bxxx" annotations with site-specific reasons. A new finding
+# here means either a real issue to fix or a false positive to annotate
+# with a reason -- do not widen the skip list to silence it.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/*.py'
+      - '.bandit'
+      - 'pyproject.toml'
+      - '.github/workflows/bandit-critical.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - '**/*.py'
+      - '.bandit'
+      - 'pyproject.toml'
+      - '.github/workflows/bandit-critical.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bandit-critical-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bandit:
+    name: Bandit Medium+ (critical) check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Bandit (pinned)
+        run: pip install bandit==1.9.4
+
+      - name: Bandit critical check
+        run: bandit -r . -ll -c .bandit
