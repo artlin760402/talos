@@ -59,8 +59,13 @@ a platform binary (esbuild-style optionalDependencies), Linux x64 first.
 - Main window: native webview loading the dashboard
   (default `http://127.0.0.1:9119`, override `TALOS_DASHBOARD_URL`).
 - Backend: if nothing listens on the dashboard port, spawns
-  `TALOS_BACKEND_CMD` (default `hermes webapp`) and kills it on exit.
-  Best-effort — start the backend yourself if the command differs.
+  `TALOS_BACKEND_CMD` (default `hermes webapp`), waits for it to accept
+  connections (`TALOS_BACKEND_WAIT_SECS`, default 15), restarts it on
+  crash (max 3, 1s/2s/4s backoff), appends its output to
+  `TALOS_BACKEND_LOG` (default `$TMPDIR/talos-backend.log`), and kills
+  only the child it spawned on exit. An externally started gateway
+  (hermes CLI) is used as-is and never killed or replaced, so Talos
+  and the CLI coexist on one gateway.
 - Sidebar: commands the frontend calls via Tauri `invoke`:
   - `open_sidebar { url, x, y, width, height }` — create/navigate the
     native child webview at that logical box.
