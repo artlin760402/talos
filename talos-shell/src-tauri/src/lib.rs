@@ -32,6 +32,8 @@ use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, WindowBuilder,
 };
 
+mod vault_fill;
+
 const SIDEBAR_LABEL: &str = "sidebar";
 
 /// Max automatic restarts of a Talos-spawned backend that crashes.
@@ -281,6 +283,36 @@ async fn sidebar_eval(app: AppHandle, script: String) -> Result<(), String> {
     sidebar.eval(&script).map_err(|e| e.to_string())
 }
 
+/// Fill a saved vault login into the sidebar page (key button).
+///
+/// The dashboard passes only the opaque vault handle, the origin the
+/// login was picked for, and a one-shot gateway WS auth URL. The
+/// password itself is resolved by the backend and carried by Rust
+/// straight into the sidebar webview — it never enters dashboard JS.
+/// See `vault_fill.rs` for the security contract.
+#[tauri::command]
+async fn vault_fill_sidebar(
+    app: AppHandle,
+    handle: String,
+    origin: String,
+    ws_url: String,
+    profile: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let dashboard = dashboard_url();
+    tauri::async_runtime::spawn_blocking(move || {
+        vault_fill::fill_sidebar_blocking(
+            &app,
+            &handle,
+            &origin,
+            &ws_url,
+            &dashboard,
+            profile.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| "vault fill interrupted".to_string())?
+}
+
 pub fn run() {
     let url = dashboard_url();
     // Coexist with an externally started gateway (hermes CLI): connect
@@ -312,7 +344,8 @@ pub fn run() {
             open_sidebar,
             resize_sidebar,
             close_sidebar,
-            sidebar_eval
+            sidebar_eval,
+            vault_fill_sidebar
         ])
         .setup(move |app| {
             let window = WindowBuilder::new(app, "main")

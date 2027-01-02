@@ -5,6 +5,7 @@ import {
   setConfiguredSidebarUrl,
   tauriInvoke,
 } from "@/lib/talos-sidebar";
+import { TalosVaultPicker } from "@/components/TalosVaultPicker";
 
 /** Settings bar for the Talos native sidebar URL.
  *
@@ -84,6 +85,7 @@ export function TalosSidebarUrlSettings({
         </button>
       </div>
       {error ? <p className="text-[11px] text-destructive">{error}</p> : null}
+      <TalosVaultPicker />
     </div>
   );
 }
