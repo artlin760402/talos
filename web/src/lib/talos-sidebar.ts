@@ -2,8 +2,9 @@
  *
  * When the dashboard runs inside the Talos Tauri shell
  * (`window.__TAURI__` present, `withGlobalTauri` on) and a sidebar URL
- * is configured (`localStorage["talos-sidebar-url"]`), the cockpit
- * sidebar pane is a native child webview positioned by Rust via the
+ * is configured (`localStorage["talos-sidebar-url"]`, settable from
+ * the settings bar in CockpitSidebarSlot), the cockpit sidebar pane
+ * is a native child webview positioned by Rust via the
  * `open_sidebar` / `resize_sidebar` / `close_sidebar` commands —
  * not an iframe, so no X-Frame-Options/CSP sandbox limits.
  *
@@ -40,6 +41,48 @@ export function configuredSidebarUrl(
   } catch {
     return null;
   }
+}
+
+/** Validate a user-entered sidebar URL. Only http(s) — the native
+ *  pane must never be pointed at file:/javascript:/data: URLs.
+ *  Returns the normalized URL, or null when invalid/blank. */
+export function normalizeSidebarUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+export type SetSidebarUrlResult =
+  | { ok: true; url: string | null }
+  | { ok: false; error: string };
+
+/** Persist (or, for blank input, clear) the sidebar URL. */
+export function setConfiguredSidebarUrl(
+  storage: Pick<Storage, "setItem" | "removeItem">,
+  raw: string,
+): SetSidebarUrlResult {
+  if (!raw.trim()) {
+    try {
+      storage.removeItem(TALOS_SIDEBAR_URL_KEY);
+    } catch {
+      return { ok: false, error: "Could not clear the saved URL." };
+    }
+    return { ok: true, url: null };
+  }
+  const url = normalizeSidebarUrl(raw);
+  if (!url) return { ok: false, error: "Enter a valid http(s) URL." };
+  try {
+    storage.setItem(TALOS_SIDEBAR_URL_KEY, url);
+  } catch {
+    return { ok: false, error: "Could not save the URL." };
+  }
+  return { ok: true, url };
 }
 
 /** Viewport rect in logical pixels — what Rust expects. Do NOT scale
