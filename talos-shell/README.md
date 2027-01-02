@@ -1,5 +1,10 @@
 # Talos
 
+> **The main change: Electron is removed.** This shell replaces the
+> Electron desktop app with native **Rust + Tauri v2** — no bundled
+> Chromium, ~1GB install down to tens of megabytes, and a sidebar built
+> on native child webviews instead of a sandboxed iframe.
+
 > The bronze giant guarded by the hundred-pace snake.
 
 ## The Story
@@ -94,9 +99,12 @@ credential with workflows permission to push).
 
 ### Stubbed / not yet
 
-- The real `web/` dashboard does not call the sidebar commands yet;
-  only the bundled demo page does (next slice: wire the dashboard
-  sidebar layout to `open_sidebar`/`resize_sidebar`).
+- The real `web/` dashboard sidebar is wired to the child-webview
+  commands (`web/src/lib/talos-sidebar.ts`): inside Tauri with
+  `localStorage["talos-sidebar-url"]` set, the cockpit sidebar box is
+  carried by the native child webview and synced on layout changes;
+  in a plain browser, or without that URL, the plugin slot behaves
+  exactly as upstream. A sidebar URL settings UI is still to come.
 - No tray, global shortcuts, auto-update, deep links (Phase 4).
 - Icon: hundred-pace snake emblem (`src-tauri/icons/icon.png`).
 - Windows/macOS untested; Linux first.
