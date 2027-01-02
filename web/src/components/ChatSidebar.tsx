@@ -33,6 +33,8 @@ import { Badge } from '@nous-research/ui/ui/components/badge'
 import { Card } from '@nous-research/ui/ui/components/card'
 
 import { ModelPickerDialog } from '@/components/ModelPickerDialog'
+import { VaultPromptDialog } from '@/components/VaultPromptDialog'
+import { createVaultPromptHandler, type VaultPrompt } from '@/lib/vault-prompts'
 import { ModelReloadConfirm } from '@/components/ModelReloadConfirm'
 import { ReasoningPicker } from '@/components/ReasoningPicker'
 import { GatewayClient, type ConnectionState } from '@/lib/gatewayClient'
@@ -162,6 +164,9 @@ export function ChatSidebar({
   const sidecarGaveUpRef = useRef(false)
 
   const [state, setState] = useState<ConnectionState>('idle')
+  // Vault prompts (save-login / unlock / one-time code) queued from the
+  // sidecar's server→client requests; shown one at a time as a modal.
+  const [vaultPrompts, setVaultPrompts] = useState<VaultPrompt[]>([])
   const [info, setInfo] = useState<SessionInfo>({})
   const [modelOpen, setModelOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -582,6 +587,22 @@ export function ChatSidebar({
     }
   }, [refreshEffectiveModel, version])
 
+  // Answer vault.* server requests with a modal (Desktop parity). Other
+  // server requests keep the channel's default decline. Registered once
+  // on the long-lived client so reconnect replays reach the same queue;
+  // a replayed prompt already queued is not duplicated.
+  useEffect(
+    () =>
+      gw.onRequest(
+        createVaultPromptHandler(prompt =>
+          setVaultPrompts(queue =>
+            queue.some(p => p.id === prompt.id) ? queue : [...queue, prompt]
+          )
+        )
+      ),
+    [gw]
+  )
+
   const reconnect = useCallback(() => {
     setError(null)
     setModelNotice(null)
@@ -738,6 +759,13 @@ export function ChatSidebar({
           }}
         />
       )}
+
+      <VaultPromptDialog
+        prompt={vaultPrompts[0] ?? null}
+        onDone={done =>
+          setVaultPrompts(queue => queue.filter(p => p.id !== done.id))
+        }
+      />
 
       <ModelReloadConfirm
         model={pendingReloadModel}
